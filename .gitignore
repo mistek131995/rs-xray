@@ -1,0 +1,16 @@
+/target/
+/rsxray_data/
+/rustxray_data/
+**/*.rs.bk
+*.pdb
+*.log
+*.exe
+*.dll
+*.dat
+*.zip
+*.sha256
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
