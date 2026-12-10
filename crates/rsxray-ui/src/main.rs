@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod i18n;
+mod icons;
 
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -98,6 +99,7 @@ struct App {
     is_elevated: bool,
     installed_cores: Vec<InstalledCore>,
     remote_releases: Vec<RemoteCoreRelease>,
+    is_fetching_releases: bool,
     downloading_release_idx: Option<usize>,
     is_connected: bool,
     is_busy: bool,
@@ -138,6 +140,7 @@ enum Message {
     ImportFinished(Result<ImportOutcome, String>),
     UpdateSubscription(Uuid),
     SubscriptionUpdated(Uuid, Result<ImportOutcome, String>),
+    OpenSubscriptionUrl(Uuid),
     DeleteSubscription(Uuid),
     ToggleSubCollapse(Uuid),
     ToggleManualCollapse,
@@ -193,6 +196,7 @@ impl App {
             is_elevated,
             installed_cores,
             remote_releases: Vec::new(),
+            is_fetching_releases: false,
             downloading_release_idx: None,
             is_connected: false,
             is_busy: false,
@@ -401,6 +405,12 @@ impl App {
         match message {
             Message::SwitchTab(tab) => {
                 self.tab = tab;
+                if tab == Tab::Cores
+                    && self.remote_releases.is_empty()
+                    && !self.is_fetching_releases
+                {
+                    return self.update(Message::FetchReleases);
+                }
                 Task::none()
             }
             Message::ToggleConnect => {
@@ -736,6 +746,14 @@ impl App {
                 self.save_data();
                 Task::none()
             }
+            Message::OpenSubscriptionUrl(sub_id) => {
+                if let Some(sub) = self.data.subscriptions.iter().find(|s| s.id == sub_id) {
+                    if let Err(e) = open_url_in_browser(&sub.url) {
+                        self.status_message = e;
+                    }
+                }
+                Task::none()
+            }
             Message::ToggleSubCollapse(sub_id) => {
                 if !self.collapsed_subs.remove(&sub_id) {
                     self.collapsed_subs.insert(sub_id);
@@ -800,7 +818,11 @@ impl App {
                 Task::none()
             }
             Message::FetchReleases => {
+                if self.is_fetching_releases {
+                    return Task::none();
+                }
                 let s = i18n::tr(self.data.settings.language);
+                self.is_fetching_releases = true;
                 self.status_message = s.status_fetching_releases.to_string();
                 Task::perform(
                     async {
@@ -813,6 +835,7 @@ impl App {
             }
             Message::ReleasesFetched(res) => {
                 let s = i18n::tr(self.data.settings.language);
+                self.is_fetching_releases = false;
                 match res {
                     Ok(rels) => {
                         self.status_message = format!("{}: {}", s.status_found_releases, rels.len());
@@ -1114,19 +1137,31 @@ impl App {
 
     fn view_sidebar(&self) -> Element<'_, Message> {
         let s = i18n::tr(self.data.settings.language);
-        let nav_btn = |label: &'static str, tab: Tab| {
+        let nav_btn = |icon_bytes: &'static [u8], label: &'static str, tab: Tab| {
             let active = self.tab == tab;
-            button(text(label).size(15))
-                .width(Length::Fill)
-                .padding([10, 14])
-                .style(move |theme, status| {
-                    if active {
-                        button::primary(theme, status)
-                    } else {
-                        button::text(theme, status)
-                    }
-                })
-                .on_press(Message::SwitchTab(tab))
+            let icon_color = if active {
+                Color::WHITE
+            } else {
+                Color::from_rgb(0.62, 0.67, 0.76)
+            };
+            button(
+                row![
+                    icons::render(icon_bytes, 16.0, icon_color),
+                    text(label).size(15),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center),
+            )
+            .width(Length::Fill)
+            .padding([10, 12])
+            .style(move |theme, status| {
+                if active {
+                    button::primary(theme, status)
+                } else {
+                    button::text(theme, status)
+                }
+            })
+            .on_press(Message::SwitchTab(tab))
         };
 
         container(
@@ -1136,10 +1171,10 @@ impl App {
                     .size(12)
                     .color(Color::from_rgb(0.5, 0.55, 0.65)),
                 Space::new().height(20),
-                nav_btn(s.nav_dashboard, Tab::Dashboard),
-                nav_btn(s.nav_servers, Tab::Servers),
-                nav_btn(s.nav_cores, Tab::Cores),
-                nav_btn(s.nav_logs, Tab::Logs),
+                nav_btn(icons::ICON_HOME, s.nav_dashboard, Tab::Dashboard),
+                nav_btn(icons::ICON_LAYERS, s.nav_servers, Tab::Servers),
+                nav_btn(icons::ICON_CPU, s.nav_cores, Tab::Cores),
+                nav_btn(icons::ICON_TERMINAL, s.nav_logs, Tab::Logs),
                 Space::new().height(Length::Fill),
                 pick_list(
                     vec![Language::Russian, Language::English],
@@ -1270,9 +1305,17 @@ impl App {
                     text(url_test_str)
                         .size(14)
                         .color(Color::from_rgb(0.45, 0.85, 0.55)),
-                    button(s.btn_url_test)
-                        .style(button::secondary)
+                    icon_tooltip(
+                        button(icons::render(
+                            icons::ICON_ACTIVITY,
+                            15.0,
+                            Color::from_rgb(0.86, 0.90, 0.96),
+                        ))
+                        .style(dark_surface_button)
+                        .padding([7, 10])
                         .on_press(Message::RunUrlTest),
+                        s.btn_url_test,
+                    ),
                 ]
                 .spacing(20)
                 .align_y(Alignment::Center),
@@ -1299,8 +1342,15 @@ impl App {
                 container(
                     row![
                         node_card.spacing(4).width(Length::Fill),
-                        button(text(connect_label).size(16))
-                            .padding([12, 28])
+                        button(
+                            row![
+                                icons::render(icons::ICON_POWER, 17.0, Color::WHITE),
+                                text(connect_label).size(16),
+                            ]
+                            .spacing(8)
+                            .align_y(Alignment::Center),
+                        )
+                        .padding([12, 24])
                             .style(move |theme, status| {
                                 if self.is_connected {
                                     button::danger(theme, status)
@@ -1376,19 +1426,23 @@ impl App {
                             })
                             .width(220),
                             tooltip(
-                                container(text("?").size(13))
-                                    .padding([6, 10])
-                                    .style(|_| container::Style {
-                                        background: Some(Background::Color(Color::from_rgb(
-                                            0.18, 0.21, 0.27,
-                                        ))),
-                                        border: Border {
-                                            color: Color::from_rgb(0.28, 0.32, 0.40),
-                                            width: 1.0,
-                                            radius: 6.0.into(),
-                                        },
-                                        ..Default::default()
-                                    }),
+                                container(icons::render(
+                                    icons::ICON_HELP,
+                                    16.0,
+                                    Color::from_rgb(0.70, 0.75, 0.84),
+                                ))
+                                .padding([7, 9])
+                                .style(|_| container::Style {
+                                    background: Some(Background::Color(Color::from_rgb(
+                                        0.16, 0.19, 0.25,
+                                    ))),
+                                    border: Border {
+                                        color: Color::from_rgb(0.24, 0.28, 0.36),
+                                        width: 1.0,
+                                        radius: 6.0.into(),
+                                    },
+                                    ..Default::default()
+                                }),
                                 container(text(s.help_connection_modes).size(12).width(340))
                                     .padding(10)
                                     .style(|_| container::Style {
@@ -1452,13 +1506,27 @@ impl App {
                 .on_submit(Message::ImportFromInput)
                 .padding(10)
                 .width(Length::Fill),
-            button(s.btn_import)
-                .padding([10, 18])
-                .on_press(Message::ImportFromInput),
-            button(s.btn_paste_import)
-                .style(button::secondary)
-                .padding([10, 16])
+            button(
+                row![
+                    icons::render(icons::ICON_PLUS, 15.0, Color::WHITE),
+                    text(s.btn_import).size(14),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center),
+            )
+            .padding([10, 16])
+            .on_press(Message::ImportFromInput),
+            icon_tooltip(
+                button(icons::render(
+                    icons::ICON_CLIPBOARD,
+                    16.0,
+                    Color::from_rgb(0.86, 0.90, 0.96),
+                ))
+                .style(dark_surface_button)
+                .padding([10, 12])
                 .on_press(Message::PasteAndImport),
+                s.btn_paste_import,
+            ),
         ]
         .spacing(8)
         .align_y(Alignment::Center);
@@ -1474,14 +1542,22 @@ impl App {
                 .map(|n| self.view_node_card(n))
                 .collect();
             let count = sub_nodes.len();
-            let meta = format_sub_meta(sub, count, s.sub_srv_unit);
+            let meta = format_sub_meta(sub, count, self.data.settings.language);
             let is_collapsed = self.collapsed_subs.contains(&sub.id);
 
             let header = row![
-                button(text(if is_collapsed { "▸" } else { "▾" }).size(14))
-                    .style(button::text)
-                    .padding([4, 8])
-                    .on_press(Message::ToggleSubCollapse(sub.id)),
+                button(icons::render(
+                    if is_collapsed {
+                        icons::ICON_CHEVRON_RIGHT
+                    } else {
+                        icons::ICON_CHEVRON_DOWN
+                    },
+                    16.0,
+                    Color::from_rgb(0.75, 0.80, 0.88),
+                ))
+                .style(button::text)
+                .padding([4, 6])
+                .on_press(Message::ToggleSubCollapse(sub.id)),
                 column![
                     text(&sub.name).size(15),
                     text(meta)
@@ -1490,15 +1566,41 @@ impl App {
                 ]
                 .spacing(2)
                 .width(Length::Fill),
-                button(s.btn_update_sub)
-                    .style(button::secondary)
+                icon_tooltip(
+                    button(icons::render(
+                        icons::ICON_EXTERNAL_LINK,
+                        15.0,
+                        Color::from_rgb(0.75, 0.80, 0.88),
+                    ))
+                    .style(subtle_icon_button)
+                    .padding([7, 8])
+                    .on_press(Message::OpenSubscriptionUrl(sub.id)),
+                    s.btn_open_sub,
+                ),
+                icon_tooltip(
+                    button(icons::render(
+                        icons::ICON_REFRESH,
+                        15.0,
+                        Color::from_rgb(0.75, 0.80, 0.88),
+                    ))
+                    .style(subtle_icon_button)
+                    .padding([7, 8])
                     .on_press(Message::UpdateSubscription(sub.id)),
-                button("✕")
+                    s.btn_update_sub,
+                ),
+                icon_tooltip(
+                    button(icons::render(
+                        icons::ICON_TRASH,
+                        15.0,
+                        Color::from_rgb(0.70, 0.74, 0.80),
+                    ))
                     .style(subtle_danger_button)
-                    .padding([6, 10])
+                    .padding([7, 8])
                     .on_press(Message::DeleteSubscription(sub.id)),
+                    s.btn_delete,
+                ),
             ]
-            .spacing(8)
+            .spacing(6)
             .align_y(Alignment::Center);
 
             let divider = container(Space::new().height(1))
@@ -1551,10 +1653,18 @@ impl App {
         if !manual_nodes.is_empty() {
             let manual_count = manual_nodes.len();
             let header = row![
-                button(text(if self.collapsed_manual { "▸" } else { "▾" }).size(14))
-                    .style(button::text)
-                    .padding([4, 8])
-                    .on_press(Message::ToggleManualCollapse),
+                button(icons::render(
+                    if self.collapsed_manual {
+                        icons::ICON_CHEVRON_RIGHT
+                    } else {
+                        icons::ICON_CHEVRON_DOWN
+                    },
+                    16.0,
+                    Color::from_rgb(0.75, 0.80, 0.88),
+                ))
+                .style(button::text)
+                .padding([4, 6])
+                .on_press(Message::ToggleManualCollapse),
                 text(format!("{} ({manual_count})", s.label_manual_servers))
                     .size(15)
                     .width(Length::Fill),
@@ -1597,18 +1707,34 @@ impl App {
             .width(Length::Fill)
             .into()
         } else {
-            scrollable(column(groups).spacing(12))
-                .height(Length::Fill)
-                .into()
+            scrollable(
+                column(groups)
+                    .spacing(12)
+                    .padding(iced::Padding {
+                        top: 0.0,
+                        right: 12.0,
+                        bottom: 0.0,
+                        left: 0.0,
+                    }),
+            )
+            .height(Length::Fill)
+            .into()
         };
 
         column![
             row![
                 text(s.servers_title).size(24).width(Length::Fill),
-                button(s.btn_ping_all)
-                    .style(button::secondary)
-                    .padding([7, 14])
+                icon_tooltip(
+                    button(icons::render(
+                        icons::ICON_ACTIVITY,
+                        15.0,
+                        Color::from_rgb(0.86, 0.90, 0.96),
+                    ))
+                    .style(dark_surface_button)
+                    .padding([7, 10])
                     .on_press(Message::PingAll),
+                    s.btn_ping_all,
+                ),
                 text(s.label_auto_ping)
                     .size(13)
                     .color(Color::from_rgb(0.6, 0.65, 0.72)),
@@ -1703,16 +1829,30 @@ impl App {
             row![
                 info_button,
                 text(latency_str).size(13).color(latency_color),
-                button(s.btn_ping)
-                    .style(button::secondary)
-                    .padding([6, 12])
+                icon_tooltip(
+                    button(icons::render(
+                        icons::ICON_ACTIVITY,
+                        15.0,
+                        Color::from_rgb(0.75, 0.80, 0.88),
+                    ))
+                    .style(subtle_icon_button)
+                    .padding([7, 8])
                     .on_press(Message::PingNode(node.id)),
-                button("✕")
+                    s.btn_ping,
+                ),
+                icon_tooltip(
+                    button(icons::render(
+                        icons::ICON_TRASH,
+                        15.0,
+                        Color::from_rgb(0.70, 0.74, 0.80),
+                    ))
                     .style(subtle_danger_button)
-                    .padding([6, 10])
+                    .padding([7, 8])
                     .on_press(Message::DeleteNode(node.id)),
+                    s.btn_delete,
+                ),
             ]
-            .spacing(8)
+            .spacing(6)
             .align_y(Alignment::Center),
         )
         .padding([8, 12])
@@ -1757,13 +1897,22 @@ impl App {
                                 if is_active {
                                     button::primary(t, st)
                                 } else {
-                                    button::secondary(t, st)
+                                    dark_surface_button(t, st)
                                 }
                             })
+                            .padding([7, 14])
                             .on_press(Message::SelectCoreVersion(ver)),
-                        button(s.btn_delete)
-                            .style(button::danger)
+                        icon_tooltip(
+                            button(icons::render(
+                                icons::ICON_TRASH,
+                                15.0,
+                                Color::from_rgb(0.70, 0.74, 0.80),
+                            ))
+                            .style(subtle_danger_button)
+                            .padding([7, 8])
                             .on_press(Message::DeleteCoreVersion(ver_del)),
+                            s.btn_delete,
+                        ),
                     ]
                     .spacing(10)
                     .align_y(Alignment::Center),
@@ -1795,14 +1944,37 @@ impl App {
                 let is_downloading = self.downloading_release_idx == Some(idx);
                 let size_mb = rel.size_bytes as f64 / (1024.0 * 1024.0);
 
-                let action_btn = if already {
-                    button(s.btn_installed).style(button::secondary)
+                let action_btn: Element<'_, Message> = if already {
+                    text(s.btn_installed)
+                        .size(13)
+                        .color(Color::from_rgb(0.45, 0.85, 0.55))
+                        .into()
                 } else if is_downloading {
-                    button(s.btn_downloading).style(button::secondary)
+                    text(s.btn_downloading)
+                        .size(13)
+                        .color(Color::from_rgb(0.65, 0.72, 0.82))
+                        .into()
                 } else if self.downloading_release_idx.is_some() {
-                    button(s.btn_download).style(button::secondary)
+                    button(icons::render(
+                        icons::ICON_DOWNLOAD,
+                        15.0,
+                        Color::from_rgb(0.45, 0.48, 0.55),
+                    ))
+                    .style(subtle_icon_button)
+                    .padding([7, 10])
+                    .into()
                 } else {
-                    button(s.btn_download).on_press(Message::InstallRelease(idx))
+                    icon_tooltip(
+                        button(icons::render(
+                            icons::ICON_DOWNLOAD,
+                            15.0,
+                            Color::from_rgb(0.86, 0.90, 0.96),
+                        ))
+                        .style(dark_surface_button)
+                        .padding([7, 10])
+                        .on_press(Message::InstallRelease(idx)),
+                        s.btn_download,
+                    )
                 };
 
                 container(
@@ -1842,19 +2014,45 @@ impl App {
             column(installed).spacing(6).into()
         };
 
-        let remote_section: Element<'_, Message> = if remote.is_empty() {
+        let remote_section: Element<'_, Message> = if self.is_fetching_releases && remote.is_empty() {
+            text(s.status_fetching_releases)
+                .size(13)
+                .color(Color::from_rgb(0.65, 0.72, 0.82))
+                .into()
+        } else if remote.is_empty() {
             text(s.empty_remote_releases)
                 .size(13)
                 .color(Color::from_rgb(0.55, 0.58, 0.65))
                 .into()
         } else {
-            scrollable(column(remote).spacing(6)).height(Length::Fill).into()
+            scrollable(
+                column(remote)
+                    .spacing(6)
+                    .padding(iced::Padding {
+                        top: 0.0,
+                        right: 12.0,
+                        bottom: 0.0,
+                        left: 0.0,
+                    }),
+            )
+            .height(Length::Fill)
+            .into()
         };
 
         column![
             row![
                 text(s.cores_title).size(24).width(Length::Fill),
-                button(s.btn_check_releases).on_press(Message::FetchReleases),
+                icon_tooltip(
+                    button(icons::render(
+                        icons::ICON_REFRESH,
+                        16.0,
+                        Color::from_rgb(0.86, 0.90, 0.96),
+                    ))
+                    .style(dark_surface_button)
+                    .padding([8, 10])
+                    .on_press(Message::FetchReleases),
+                    s.btn_check_releases,
+                ),
             ]
             .align_y(Alignment::Center),
             text(s.label_installed).size(16),
@@ -1877,10 +2075,28 @@ impl App {
         column![
             row![
                 text(s.logs_title).size(24).width(Length::Fill),
-                button(s.btn_copy)
-                    .style(button::secondary)
+                icon_tooltip(
+                    button(icons::render(
+                        icons::ICON_COPY,
+                        15.0,
+                        Color::from_rgb(0.75, 0.80, 0.88),
+                    ))
+                    .style(subtle_icon_button)
+                    .padding([7, 8])
                     .on_press(Message::CopyLogs),
-                button(s.btn_clear).on_press(Message::ClearLogs),
+                    s.btn_copy,
+                ),
+                icon_tooltip(
+                    button(icons::render(
+                        icons::ICON_TRASH,
+                        15.0,
+                        Color::from_rgb(0.70, 0.74, 0.80),
+                    ))
+                    .style(subtle_danger_button)
+                    .padding([7, 8])
+                    .on_press(Message::ClearLogs),
+                    s.btn_clear,
+                ),
             ]
             .spacing(8)
             .align_y(Alignment::Center),
@@ -1907,6 +2123,93 @@ impl App {
     }
 }
 
+fn icon_tooltip<'a>(
+    content: impl Into<Element<'a, Message>>,
+    tip: &'a str,
+) -> Element<'a, Message> {
+    tooltip(
+        content,
+        container(text(tip).size(12))
+            .padding([5, 9])
+            .style(|_| container::Style {
+                background: Some(Background::Color(Color::from_rgb(0.08, 0.10, 0.14))),
+                border: Border {
+                    color: Color::from_rgb(0.24, 0.28, 0.36),
+                    width: 1.0,
+                    radius: 5.0.into(),
+                },
+                ..Default::default()
+            }),
+        tooltip::Position::Top,
+    )
+    .into()
+}
+
+fn open_url_in_browser(url: &str) -> Result<(), String> {
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        return Err("Unsupported subscription URL scheme".to_string());
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        std::process::Command::new("cmd")
+            .args(["/C", "start", "", url])
+            .creation_flags(0x08000000)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(url)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(url)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+fn dark_surface_button(theme: &Theme, status: button::Status) -> button::Style {
+    let mut style = button::secondary(theme, status);
+    style.text_color = Color::from_rgb(0.88, 0.91, 0.96);
+    style.border = Border {
+        color: Color::from_rgb(0.24, 0.28, 0.36),
+        width: 1.0,
+        radius: 6.0.into(),
+    };
+    style.background = Some(Background::Color(match status {
+        button::Status::Hovered => Color::from_rgb(0.21, 0.25, 0.33),
+        button::Status::Pressed => Color::from_rgb(0.14, 0.17, 0.23),
+        _ => Color::from_rgb(0.16, 0.19, 0.25),
+    }));
+    style
+}
+
+fn subtle_icon_button(theme: &Theme, status: button::Status) -> button::Style {
+    let mut style = button::text(theme, status);
+    style.border = Border {
+        color: Color::TRANSPARENT,
+        width: 0.0,
+        radius: 6.0.into(),
+    };
+    match status {
+        button::Status::Hovered | button::Status::Pressed => {
+            style.text_color = Color::WHITE;
+            style.background = Some(Background::Color(Color::from_rgb(0.20, 0.24, 0.32)));
+        }
+        _ => {
+            style.text_color = Color::from_rgb(0.70, 0.75, 0.84);
+        }
+    }
+    style
+}
+
 fn subtle_danger_button(theme: &Theme, status: button::Status) -> button::Style {
     let mut style = button::text(theme, status);
     match status {
@@ -1931,8 +2234,34 @@ fn format_speed(bps: u64) -> String {
     }
 }
 
-fn format_sub_meta(sub: &SubModel, node_count: usize, srv_unit: &str) -> String {
-    let mut parts = vec![format!("{node_count} {srv_unit}")];
+fn format_profiles_count(count: usize, lang: Language) -> String {
+    match lang {
+        Language::Russian => {
+            let mod100 = count % 100;
+            let mod10 = count % 10;
+            let word = if (11..=14).contains(&mod100) {
+                "профилей"
+            } else if mod10 == 1 {
+                "профиль"
+            } else if (2..=4).contains(&mod10) {
+                "профиля"
+            } else {
+                "профилей"
+            };
+            format!("{count} {word}")
+        }
+        Language::English => {
+            if count == 1 {
+                "1 profile".to_string()
+            } else {
+                format!("{count} profiles")
+            }
+        }
+    }
+}
+
+fn format_sub_meta(sub: &SubModel, node_count: usize, lang: Language) -> String {
+    let mut parts = vec![format_profiles_count(node_count, lang)];
     let used = sub.upload_bytes.unwrap_or(0) + sub.download_bytes.unwrap_or(0);
     let used_gb = used as f64 / (1024.0 * 1024.0 * 1024.0);
     match sub.total_bytes {
