@@ -1336,29 +1336,93 @@ impl App {
             Space::new().height(0).into()
         };
 
+        let needs_admin_for_tun = self.data.settings.connection_mode == ConnectionMode::Tun
+            && !self.is_elevated
+            && !self.is_connected;
+
+        let primary_action_btn: Element<'_, Message> = if needs_admin_for_tun {
+            button(
+                row![
+                    icons::render(icons::ICON_SHIELD_ALERT, 17.0, Color::WHITE),
+                    text(s.btn_restart_admin).size(16),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            )
+            .padding([12, 24])
+            .style(button::danger)
+            .on_press(Message::RestartAsAdmin)
+            .into()
+        } else {
+            button(
+                row![
+                    icons::render(icons::ICON_POWER, 17.0, Color::WHITE),
+                    text(connect_label).size(16),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            )
+            .padding([12, 24])
+            .style(move |theme, status| {
+                if self.is_connected {
+                    button::danger(theme, status)
+                } else {
+                    button::primary(theme, status)
+                }
+            })
+            .on_press(Message::ToggleConnect)
+            .into()
+        };
+
+        let admin_banner: Element<'_, Message> = if needs_admin_for_tun {
+            container(
+                row![
+                    icons::render(
+                        icons::ICON_SHIELD_ALERT,
+                        20.0,
+                        Color::from_rgb(0.98, 0.72, 0.25),
+                    ),
+                    column![
+                        text(s.tun_admin_banner_title)
+                            .size(13)
+                            .color(Color::from_rgb(0.98, 0.85, 0.55)),
+                        text(s.tun_admin_banner_desc)
+                            .size(12)
+                            .color(Color::from_rgb(0.76, 0.78, 0.84)),
+                    ]
+                    .spacing(2)
+                    .width(Length::Fill),
+                    button(text(s.btn_switch_system_proxy).size(12))
+                        .padding([7, 12])
+                        .style(dark_surface_button)
+                        .on_press(Message::SelectConnectionMode(ConnectionMode::SystemProxy)),
+                ]
+                .spacing(12)
+                .align_y(Alignment::Center),
+            )
+            .padding([12, 16])
+            .width(Length::Fill)
+            .style(|_| container::Style {
+                background: Some(Background::Color(Color::from_rgb(0.20, 0.14, 0.10))),
+                border: Border {
+                    color: Color::from_rgb(0.65, 0.42, 0.16),
+                    width: 1.0,
+                    radius: 8.0.into(),
+                },
+                ..Default::default()
+            })
+            .into()
+        } else {
+            Space::new().height(0).into()
+        };
+
         scrollable(
             column![
                 text(s.dashboard_title).size(24),
                 container(
                     row![
                         node_card.spacing(4).width(Length::Fill),
-                        button(
-                            row![
-                                icons::render(icons::ICON_POWER, 17.0, Color::WHITE),
-                                text(connect_label).size(16),
-                            ]
-                            .spacing(8)
-                            .align_y(Alignment::Center),
-                        )
-                        .padding([12, 24])
-                            .style(move |theme, status| {
-                                if self.is_connected {
-                                    button::danger(theme, status)
-                                } else {
-                                    button::primary(theme, status)
-                                }
-                            })
-                            .on_press(Message::ToggleConnect),
+                        primary_action_btn,
                     ]
                     .spacing(16)
                     .align_y(Alignment::Center)
@@ -1374,6 +1438,7 @@ impl App {
                     },
                     ..Default::default()
                 }),
+                admin_banner,
                 telemetry_row,
                 row![
                     column![
@@ -1458,17 +1523,6 @@ impl App {
                                     }),
                                 tooltip::Position::Bottom,
                             ),
-                            if self.data.settings.connection_mode == ConnectionMode::Tun
-                                && !self.is_elevated
-                            {
-                                Element::from(
-                                    button(text(s.btn_restart_admin))
-                                        .style(button::danger)
-                                        .on_press(Message::RestartAsAdmin),
-                                )
-                            } else {
-                                Element::from(Space::new().width(0))
-                            }
                         ]
                         .align_y(Alignment::Center)
                         .spacing(8),
