@@ -185,6 +185,15 @@ impl std::fmt::Display for Language {
     }
 }
 
+/// How system traffic is routed into the proxy core.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum ConnectionMode {
+    #[default]
+    SystemProxy,
+    Tun,
+    LocalOnly,
+}
+
 /// Persistent application settings.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppSettings {
@@ -194,8 +203,25 @@ pub struct AppSettings {
     pub active_node_id: Option<Uuid>,
     pub socks_port: u16,
     pub http_port: u16,
+    #[serde(default = "default_api_port")]
+    pub api_port: u16,
     pub routing_mode: RoutingMode,
+    #[serde(default)]
+    pub connection_mode: ConnectionMode,
+    #[serde(default)]
     pub enable_system_proxy: bool,
+    #[serde(default)]
+    pub enable_tun: bool,
+    #[serde(default = "default_ping_interval")]
+    pub ping_interval_secs: u64,
+}
+
+fn default_api_port() -> u16 {
+    10085
+}
+
+fn default_ping_interval() -> u64 {
+    30
 }
 
 impl Default for AppSettings {
@@ -206,8 +232,12 @@ impl Default for AppSettings {
             active_node_id: None,
             socks_port: 10808,
             http_port: 10809,
+            api_port: 10085,
             routing_mode: RoutingMode::GlobalProxy,
+            connection_mode: ConnectionMode::SystemProxy,
             enable_system_proxy: true,
+            enable_tun: false,
+            ping_interval_secs: 30,
         }
     }
 }

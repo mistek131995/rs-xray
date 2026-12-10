@@ -9,9 +9,30 @@ pub fn generate_xray_config(node: &ProxyNode, settings: &AppSettings) -> Value {
 
     json!({
         "log": {
-            "loglevel": "warning"
+            "loglevel": "warning",
+            "access": "none"
+        },
+        "stats": {},
+        "api": {
+            "tag": "api",
+            "services": ["StatsService"]
+        },
+        "policy": {
+            "system": {
+                "statsOutboundUplink": true,
+                "statsOutboundDownlink": true
+            }
         },
         "inbounds": [
+            {
+                "tag": "api",
+                "port": settings.api_port,
+                "listen": "127.0.0.1",
+                "protocol": "dokodemo-door",
+                "settings": {
+                    "address": "127.0.0.1"
+                }
+            },
             {
                 "tag": "socks-in",
                 "port": settings.socks_port,
@@ -251,11 +272,23 @@ fn build_stream_settings(node: &ProxyNode) -> Value {
 }
 
 fn build_routing(mode: RoutingMode) -> Value {
-    let mut rules = vec![json!({
-        "type": "field",
-        "ip": ["geoip:private"],
-        "outboundTag": "direct"
-    })];
+    let mut rules = vec![
+        json!({
+            "type": "field",
+            "inboundTag": ["api"],
+            "outboundTag": "api"
+        }),
+        json!({
+            "type": "field",
+            "ip": ["198.18.0.0/15"],
+            "outboundTag": "block"
+        }),
+        json!({
+            "type": "field",
+            "ip": ["geoip:private"],
+            "outboundTag": "direct"
+        }),
+    ];
 
     if mode == RoutingMode::BypassLanAndRu {
         rules.push(json!({
@@ -288,7 +321,8 @@ mod tests {
         let settings = AppSettings::default();
         let cfg = generate_xray_config(&node, &settings);
 
-        assert_eq!(cfg["inbounds"][0]["port"], 10808);
+        assert_eq!(cfg["inbounds"][0]["port"], 10085);
+        assert_eq!(cfg["inbounds"][1]["port"], 10808);
         assert_eq!(cfg["outbounds"][0]["protocol"], "vless");
         assert_eq!(
             cfg["outbounds"][0]["streamSettings"]["security"],

@@ -13,8 +13,10 @@ iced = { version = "0.14", features = ["tokio"] }
 tokio = { workspace = true }
 serde_json = { workspace = true }
 uuid = { workspace = true }
+chrono = { workspace = true }
 arboard = "3"
 image = { version = "0.25", default-features = false, features = ["png"] }
+tray-icon = "0.21"
 
 [build-dependencies]
 winresource = "0.1"

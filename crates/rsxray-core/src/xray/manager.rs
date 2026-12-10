@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::process::{Child, Command};
 use tokio::sync::mpsc::UnboundedSender;
@@ -243,6 +243,122 @@ pub async fn measure_tcp_latency(server: &str, port: u16) -> Option<u64> {
         Ok(Ok(_)) => Some(start.elapsed().as_millis() as u64),
         _ => None,
     }
+}
+
+/// Measures end-to-end HTTP latency through the active local SOCKS5 proxy (`cp.cloudflare.com/generate_204`).
+pub async fn measure_proxy_url_latency(socks_port: u16) -> Option<u64> {
+    let start = Instant::now();
+    let fut = async {
+        let mut stream = TcpStream::connect(("127.0.0.1", socks_port)).await.ok()?;
+        // SOCKS5 greeting: ver=5, nmethods=1, no-auth=0
+        stream.write_all(&[0x05, 0x01, 0x00]).await.ok()?;
+        let mut resp = [0u8; 2];
+        stream.read_exact(&mut resp).await.ok()?;
+        if resp != [0x05, 0x00] {
+            return None;
+        }
+        // CONNECT cp.cloudflare.com:80 (ATYP=0x03 domain)
+        let host = b"cp.cloudflare.com";
+        let mut req = Vec::with_capacity(7 + host.len());
+        req.extend_from_slice(&[0x05, 0x01, 0x00, 0x03, host.len() as u8]);
+        req.extend_from_slice(host);
+        req.extend_from_slice(&80u16.to_be_bytes());
+        stream.write_all(&req).await.ok()?;
+
+        let mut head = [0u8; 4];
+        stream.read_exact(&mut head).await.ok()?;
+        if head[1] != 0x00 {
+            return None;
+        }
+        match head[3] {
+            0x01 => {
+                let mut rest = [0u8; 6];
+                stream.read_exact(&mut rest).await.ok()?;
+            }
+            0x03 => {
+                let mut len = [0u8; 1];
+                stream.read_exact(&mut len).await.ok()?;
+                let mut rest = vec![0u8; len[0] as usize + 2];
+                stream.read_exact(&mut rest).await.ok()?;
+            }
+            0x04 => {
+                let mut rest = [0u8; 18];
+                stream.read_exact(&mut rest).await.ok()?;
+            }
+            _ => return None,
+        }
+
+        stream
+            .write_all(b"HEAD /generate_204 HTTP/1.1\r\nHost: cp.cloudflare.com\r\nConnection: close\r\n\r\n")
+            .await
+            .ok()?;
+        let mut buf = [0u8; 64];
+        let n = stream.read(&mut buf).await.ok()?;
+        let text = std::str::from_utf8(&buf[..n]).ok()?;
+        if text.contains("204") || text.contains("200") {
+            Some(start.elapsed().as_millis() as u64)
+        } else {
+            None
+        }
+    };
+
+    tokio::time::timeout(Duration::from_secs(6), fut)
+        .await
+        .ok()
+        .flatten()
+}
+
+/// Queries Xray StatsService via `xray api statsquery` and returns `(uplink_bytes, downlink_bytes)` for `proxy`.
+pub async fn query_traffic_stats(binary_path: &Path, api_port: u16) -> Option<(u64, u64)> {
+    #[derive(Deserialize)]
+    struct StatItem {
+        name: String,
+        #[serde(default)]
+        value: Option<serde_json::Value>,
+    }
+    #[derive(Deserialize)]
+    struct StatsResp {
+        #[serde(default)]
+        stat: Vec<StatItem>,
+    }
+
+    let mut cmd = Command::new(binary_path);
+    cmd.args([
+        "api",
+        "statsquery",
+        &format!("--server=127.0.0.1:{api_port}"),
+        "--pattern=outbound>>>proxy>>>traffic>>>",
+    ])
+    .stdout(Stdio::piped())
+    .stderr(Stdio::null());
+
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+
+    let out = tokio::time::timeout(Duration::from_secs(2), cmd.output())
+        .await
+        .ok()?
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+
+    let parsed: StatsResp = serde_json::from_slice(&out.stdout).ok()?;
+    let mut up = 0u64;
+    let mut down = 0u64;
+    for item in parsed.stat {
+        let val = match item.value {
+            Some(serde_json::Value::Number(n)) => n.as_u64().unwrap_or(0),
+            Some(serde_json::Value::String(s)) => s.parse::<u64>().unwrap_or(0),
+            _ => 0,
+        };
+        if item.name.ends_with("uplink") {
+            up = val;
+        } else if item.name.ends_with("downlink") {
+            down = val;
+        }
+    }
+    Some((up, down))
 }
 
 fn xray_binary_name() -> &'static str {
