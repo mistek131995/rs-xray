@@ -5,12 +5,16 @@ use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
 
 use crate::models::{AppSettings, ProxyNode, Subscription};
+use crate::vps::dpapi::{protect_vps_secrets, unprotect_vps_secrets};
+use crate::vps::models::VpsServer;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AppData {
     pub settings: AppSettings,
     pub nodes: Vec<ProxyNode>,
     pub subscriptions: Vec<Subscription>,
+    #[serde(default)]
+    pub vps_servers: Vec<VpsServer>,
 }
 
 /// Handles loading and saving application state to disk.
@@ -43,12 +47,15 @@ impl Storage {
             return Ok(AppData::default());
         }
         let raw = std::fs::read_to_string(path)?;
-        let data: AppData = serde_json::from_str(&raw)?;
+        let mut data: AppData = serde_json::from_str(&raw)?;
+        unprotect_vps_secrets(&mut data.vps_servers);
         Ok(data)
     }
 
     pub fn save(&self, data: &AppData) -> Result<()> {
-        let raw = serde_json::to_string_pretty(data)?;
+        let mut to_save = data.clone();
+        protect_vps_secrets(&mut to_save.vps_servers);
+        let raw = serde_json::to_string_pretty(&to_save)?;
         std::fs::write(self.state_file(), raw)?;
         Ok(())
     }

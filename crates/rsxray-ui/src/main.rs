@@ -2,26 +2,35 @@
 
 mod i18n;
 mod icons;
+mod single_instance;
+mod vps_panel;
 
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use iced::widget::{
     button, column, container, operation, pick_list, row, scrollable, text, text_input, tooltip,
     Space,
 };
 use iced::{Alignment, Background, Border, Color, Element, Length, Subscription, Task, Theme};
 use rsxray_core::models::{
-    ConnectionMode, InstalledCore, Language, ProxyNode, RemoteCoreRelease, RoutingMode,
+    ConnectionMode, InstalledCore, Language, Protocol, ProxyNode, RemoteCoreRelease, RoutingMode,
     Subscription as SubModel,
 };
 use rsxray_core::parser::{fetch_subscription, parse_nodes_from_text};
 use rsxray_core::storage::{AppData, Storage};
 use rsxray_core::sysproxy::set_system_proxy;
 use rsxray_core::tun::TunManager;
+use rsxray_core::vps::manager::{
+    add_inbound_on_server, control_xray_service, deploy_xray_server, fetch_vps_status_and_stats,
+    fetch_xray_logs, regenerate_reality_keys, sync_server_config, update_inbound_on_server,
+    upgrade_xray_on_server,
+};
+use rsxray_core::vps::models::ServerClient;
+use rsxray_core::vps::server_config::{client_xray_email, to_proxy_node};
 use rsxray_core::xray::config::generate_xray_config;
 use rsxray_core::xray::manager::{
     CoreManager, measure_proxy_url_latency, measure_tcp_latency, query_traffic_stats,
@@ -30,6 +39,7 @@ use tokio::sync::{Mutex, mpsc};
 use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem};
 use tray_icon::{MouseButton, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use uuid::Uuid;
+use vps_panel::{ClientConnectionPreview, DeleteTarget, VpsMessage, VpsPanelState};
 
 const ICON_PNG: &[u8] = include_bytes!("../assets/icon.png");
 
@@ -54,9 +64,15 @@ fn load_tray_icon(active: bool) -> Option<tray_icon::Icon> {
     tray_icon::Icon::from_rgba(img.into_raw(), width, height).ok()
 }
 
+const APP_TITLE: &str = "RsXray — Universal VPN Client";
+
 fn main() -> iced::Result {
+    if !single_instance::acquire_or_focus_existing(APP_TITLE) {
+        return Ok(());
+    }
+
     iced::application(App::new, App::update, App::view)
-        .title("RsXray — Universal VPN Client")
+        .title(APP_TITLE)
         .theme(App::theme)
         .window(iced::window::Settings {
             size: (980.0, 680.0).into(),
@@ -72,8 +88,8 @@ fn main() -> iced::Result {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Tab {
     Dashboard,
-    Servers,
     Cores,
+    VpsPanel,
     Logs,
 }
 
@@ -117,6 +133,7 @@ struct App {
     log_tx: mpsc::UnboundedSender<String>,
     log_rx: Arc<Mutex<Option<mpsc::UnboundedReceiver<String>>>>,
     tray_state: Option<TrayState>,
+    vps_panel: VpsPanelState,
 }
 
 #[derive(Debug, Clone)]
@@ -127,7 +144,6 @@ enum Message {
     ConnectFinished(Result<(), String>),
     DisconnectFinished,
     SelectNode(Uuid),
-    QuickSelectNode(String),
     DeleteNode(Uuid),
     PingNode(Uuid),
     PingAll,
@@ -166,6 +182,7 @@ enum Message {
     TrayMenuClicked(MenuEvent),
     QuitApp,
     QuitFinished,
+    Vps(VpsMessage),
 }
 
 impl App {
@@ -214,6 +231,7 @@ impl App {
             log_tx,
             log_rx: Arc::new(Mutex::new(Some(log_rx))),
             tray_state,
+            vps_panel: VpsPanelState::default(),
         };
 
         if app.data.settings.active_core_version.is_none() {
@@ -411,6 +429,20 @@ impl App {
                 {
                     return self.update(Message::FetchReleases);
                 }
+                if tab == Tab::VpsPanel && !self.vps_panel.is_busy {
+                    let target_id = self
+                        .vps_panel
+                        .selected_server_id
+                        .filter(|id| self.data.vps_servers.iter().any(|v| v.id == *id))
+                        .or_else(|| self.data.vps_servers.first().map(|v| v.id));
+                    if let Some(id) = target_id {
+                        if let Some(srv) = self.data.vps_servers.iter().find(|v| v.id == id) {
+                            if srv.last_status.is_none() {
+                                return self.handle_vps_message(VpsMessage::RefreshStatus(id));
+                            }
+                        }
+                    }
+                }
                 Task::none()
             }
             Message::ToggleConnect => {
@@ -497,18 +529,6 @@ impl App {
                 self.save_data();
                 if changed && self.is_connected {
                     return self.update(Message::Reconnect);
-                }
-                Task::none()
-            }
-            Message::QuickSelectNode(label) => {
-                if let Some(node) = self
-                    .data
-                    .nodes
-                    .iter()
-                    .find(|n| format!("{} ({})", n.name, n.protocol) == label)
-                {
-                    let id = node.id;
-                    return self.update(Message::SelectNode(id));
                 }
                 Task::none()
             }
@@ -793,13 +813,17 @@ impl App {
                 }
                 Task::none()
             }
-            Message::RestartAsAdmin => match TunManager::restart_as_admin() {
-                Ok(()) => self.update(Message::QuitApp),
-                Err(e) => {
-                    self.status_message = e.to_string();
-                    Task::none()
+            Message::RestartAsAdmin => {
+                single_instance::release();
+                match TunManager::restart_as_admin() {
+                    Ok(()) => self.update(Message::QuitApp),
+                    Err(e) => {
+                        let _ = single_instance::acquire_or_focus_existing(APP_TITLE);
+                        self.status_message = e.to_string();
+                        Task::none()
+                    }
                 }
-            },
+            }
             Message::SelectLanguage(lang) => {
                 self.data.settings.language = lang;
                 self.status_message = i18n::tr(lang).status_ready.to_string();
@@ -933,6 +957,9 @@ impl App {
             }
             Message::StatsResult(None) => Task::none(),
             Message::LogLine(line) => {
+                if self.vps_panel.is_busy {
+                    self.vps_panel.deploy_logs.push(line.clone());
+                }
                 self.push_log(line);
                 if self.tab == Tab::Logs {
                     return operation::snap_to(
@@ -1005,6 +1032,846 @@ impl App {
                 )
             }
             Message::QuitFinished => iced::exit(),
+            Message::Vps(vps_msg) => self.handle_vps_message(vps_msg),
+        }
+    }
+
+    fn handle_vps_message(&mut self, msg: VpsMessage) -> Task<Message> {
+        let lang = self.data.settings.language;
+        let ru = lang == Language::Russian;
+        let s = i18n::tr(lang);
+
+        match msg {
+            VpsMessage::SelectServer(id) => {
+                self.vps_panel.selected_server_id = Some(id);
+                self.vps_panel.remote_logs = None;
+                self.vps_panel.connection_preview = None;
+                self.vps_panel.confirm_delete = None;
+                self.vps_panel.editing_inbound_id = None;
+                self.vps_panel.show_add_inbound = false;
+                if !self.vps_panel.is_busy {
+                    if let Some(srv) = self.data.vps_servers.iter().find(|v| v.id == id) {
+                        if srv.last_status.is_none() {
+                            return self.handle_vps_message(VpsMessage::RefreshStatus(id));
+                        }
+                    }
+                }
+                Task::none()
+            }
+            VpsMessage::ToggleWizard(open) => {
+                if open {
+                    self.vps_panel.reset_ssh_form();
+                } else {
+                    self.vps_panel.editing_server_id = None;
+                    self.vps_panel.deploy_logs.clear();
+                }
+                self.vps_panel.show_wizard = open;
+                self.vps_panel.remote_logs = None;
+                self.vps_panel.connection_preview = None;
+                Task::none()
+            }
+            VpsMessage::EditServer(id) => {
+                if let Some(srv) = self.data.vps_servers.iter().find(|v| v.id == id).cloned() {
+                    self.vps_panel.load_server_into_form(&srv);
+                }
+                Task::none()
+            }
+            VpsMessage::ToggleAddInbound(open) => {
+                self.vps_panel.show_add_inbound = open;
+                if !open {
+                    self.vps_panel.editing_inbound_id = None;
+                }
+                Task::none()
+            }
+            VpsMessage::EditInbound(srv_id, ib_id) => {
+                if let Some(srv) = self.data.vps_servers.iter().find(|v| v.id == srv_id) {
+                    if let Some(ib) = srv.inbounds.iter().find(|i| i.id == ib_id) {
+                        self.vps_panel.load_inbound_into_form(ib);
+                    }
+                }
+                Task::none()
+            }
+            VpsMessage::FormName(v) => {
+                self.vps_panel.form_name = v;
+                Task::none()
+            }
+            VpsMessage::FormHost(v) => {
+                self.vps_panel.form_host = v;
+                Task::none()
+            }
+            VpsMessage::FormPort(v) => {
+                self.vps_panel.form_port = v;
+                Task::none()
+            }
+            VpsMessage::FormUser(v) => {
+                self.vps_panel.form_user = v;
+                Task::none()
+            }
+            VpsMessage::FormToggleAuthKey(v) => {
+                self.vps_panel.form_use_key = v;
+                Task::none()
+            }
+            VpsMessage::FormPassword(v) => {
+                self.vps_panel.form_password = v;
+                Task::none()
+            }
+            VpsMessage::FormKeyPath(v) => {
+                self.vps_panel.form_key_path = v;
+                Task::none()
+            }
+            VpsMessage::FormKeyPassphrase(v) => {
+                self.vps_panel.form_key_passphrase = v;
+                Task::none()
+            }
+            VpsMessage::PickSshKeyFile => Task::perform(
+                async {
+                    rfd::AsyncFileDialog::new()
+                        .set_title("SSH Private Key")
+                        .pick_file()
+                        .await
+                        .map(|f| f.path().to_string_lossy().to_string())
+                },
+                |path| Message::Vps(VpsMessage::SshKeyFilePicked(path)),
+            ),
+            VpsMessage::SshKeyFilePicked(path) => {
+                if let Some(p) = path {
+                    self.vps_panel.form_key_path = p;
+                }
+                Task::none()
+            }
+            VpsMessage::IbProtocol(proto) => {
+                self.vps_panel.apply_protocol_defaults(proto);
+                Task::none()
+            }
+            VpsMessage::IbPort(v) => {
+                self.vps_panel.ib_port = v;
+                Task::none()
+            }
+            VpsMessage::IbTransport(t) => {
+                self.vps_panel.ib_transport = t;
+                Task::none()
+            }
+            VpsMessage::IbSecurity(sec) => {
+                self.vps_panel.ib_security = sec;
+                Task::none()
+            }
+            VpsMessage::IbSni(v) => {
+                self.vps_panel.ib_sni = v;
+                Task::none()
+            }
+            VpsMessage::IbPath(v) => {
+                self.vps_panel.ib_path = v;
+                Task::none()
+            }
+            VpsMessage::IbCertFile(v) => {
+                self.vps_panel.ib_cert_file = v;
+                Task::none()
+            }
+            VpsMessage::IbKeyFile(v) => {
+                self.vps_panel.ib_key_file = v;
+                Task::none()
+            }
+            VpsMessage::IbFirstClient(v) => {
+                self.vps_panel.ib_first_client = v;
+                Task::none()
+            }
+            VpsMessage::FormToggleBbr(v) => {
+                self.vps_panel.form_bbr = v;
+                Task::none()
+            }
+            VpsMessage::FormToggleFirewall(v) => {
+                self.vps_panel.form_firewall = v;
+                Task::none()
+            }
+            VpsMessage::FormToggleAddToClient(v) => {
+                self.vps_panel.form_add_to_client = v;
+                Task::none()
+            }
+            VpsMessage::SaveAndDeploy => {
+                let srv = match self.vps_panel.build_server_from_form(ru) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        self.status_message = err;
+                        return Task::none();
+                    }
+                };
+                let mut opts = match self.vps_panel.build_deploy_options(ru) {
+                    Ok(o) => o,
+                    Err(err) => {
+                        self.status_message = err;
+                        return Task::none();
+                    }
+                };
+                opts.xray_version = self.data.settings.active_core_version.clone();
+                self.vps_panel.deploy_logs.clear();
+                self.vps_panel.is_busy = true;
+                self.status_message = format!("{} {}...", s.vps_deploying, srv.host);
+                let log_tx = self.log_tx.clone();
+                let srv_for_task = srv.clone();
+                Task::perform(
+                    async move {
+                        deploy_xray_server(&srv_for_task, &opts, log_tx)
+                            .await
+                            .map_err(|e| format!("{e:#}"))
+                    },
+                    move |res| Message::Vps(VpsMessage::DeployFinished(srv, res)),
+                )
+            }
+            VpsMessage::SaveWithoutDeploy => {
+                let form_srv = match self.vps_panel.build_server_from_form(ru) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        self.status_message = err;
+                        return Task::none();
+                    }
+                };
+                let srv_id = form_srv.id;
+                if let Some(existing) = self.data.vps_servers.iter_mut().find(|v| v.id == srv_id) {
+                    let host_changed = existing.host != form_srv.host || existing.port != form_srv.port;
+                    existing.name = form_srv.name;
+                    existing.host = form_srv.host;
+                    existing.port = form_srv.port;
+                    existing.username = form_srv.username;
+                    existing.auth = form_srv.auth;
+                    if host_changed {
+                        existing.host_key_fingerprint = None;
+                    }
+                    let _ = self.storage.save(&self.data);
+                    self.vps_panel.editing_server_id = None;
+                    self.vps_panel.show_wizard = false;
+                    self.status_message = s.vps_saved.to_string();
+                    return Task::none();
+                }
+
+                self.data.vps_servers.push(form_srv);
+                let _ = self.storage.save(&self.data);
+                self.vps_panel.selected_server_id = Some(srv_id);
+                self.vps_panel.show_wizard = false;
+                self.vps_panel.reset_ssh_form();
+                self.handle_vps_message(VpsMessage::RefreshStatus(srv_id))
+            }
+            VpsMessage::DeployFinished(mut srv, res) => {
+                self.vps_panel.is_busy = false;
+                self.vps_panel.busy_label = None;
+                match res {
+                    Ok((inbound, status, fp)) => {
+                        let srv_id = srv.id;
+                        srv.xray_installed = true;
+                        srv.xray_version = status.xray_version.clone();
+                        srv.os_info = status.os_name.clone();
+                        srv.host_key_fingerprint = fp;
+                        srv.last_status = Some(status);
+                        if self.vps_panel.form_add_to_client {
+                            if let Some(first_client) = inbound.clients.first() {
+                                let node = to_proxy_node(&srv.host, &srv.name, &inbound, first_client);
+                                self.data.nodes.push(node);
+                            }
+                        }
+                        srv.inbounds.push(inbound);
+                        self.data.vps_servers.push(srv);
+                        let _ = self.storage.save(&self.data);
+                        self.vps_panel.selected_server_id = Some(srv_id);
+                        self.vps_panel.show_wizard = false;
+                        self.vps_panel.reset_ssh_form();
+                        self.status_message = s.vps_deployed.to_string();
+                    }
+                    Err(err) => {
+                        self.status_message = format!("{}: {err}", s.vps_deploy_failed);
+                        self.vps_panel.deploy_logs.push(format!("[ERROR] {err}"));
+                        let _ = self.log_tx.send(format!("[VPS ERROR] {err}"));
+                    }
+                }
+                Task::none()
+            }
+            VpsMessage::DeployOnExisting(srv_id) => {
+                let Some(srv) = self.data.vps_servers.iter().find(|v| v.id == srv_id).cloned()
+                else {
+                    return Task::none();
+                };
+                let mut opts = match self.vps_panel.build_deploy_options(ru) {
+                    Ok(o) => o,
+                    Err(err) => {
+                        self.status_message = err;
+                        return Task::none();
+                    }
+                };
+                opts.xray_version = self.data.settings.active_core_version.clone();
+                self.vps_panel.deploy_logs.clear();
+                self.vps_panel.is_busy = true;
+                self.status_message = format!("{} {}...", s.vps_deploying, srv.host);
+                let log_tx = self.log_tx.clone();
+                Task::perform(
+                    async move {
+                        deploy_xray_server(&srv, &opts, log_tx)
+                            .await
+                            .map_err(|e| format!("{e:#}"))
+                    },
+                    move |res| Message::Vps(VpsMessage::DeployExistingFinished(srv_id, res)),
+                )
+            }
+            VpsMessage::DeployExistingFinished(srv_id, res) => {
+                self.vps_panel.is_busy = false;
+                self.vps_panel.busy_label = None;
+                match res {
+                    Ok((inbound, status, fp)) => {
+                        if let Some(srv) = self.data.vps_servers.iter_mut().find(|v| v.id == srv_id)
+                        {
+                            srv.xray_installed = true;
+                            srv.xray_version = status.xray_version.clone();
+                            srv.os_info = status.os_name.clone();
+                            if srv.host_key_fingerprint.is_none() {
+                                srv.host_key_fingerprint = fp;
+                            }
+                            srv.last_status = Some(status);
+                            if self.vps_panel.form_add_to_client {
+                                if let Some(first_client) = inbound.clients.first() {
+                                    let node =
+                                        to_proxy_node(&srv.host, &srv.name, &inbound, first_client);
+                                    self.data.nodes.push(node);
+                                }
+                            }
+                            srv.inbounds.push(inbound);
+                        }
+                        let _ = self.storage.save(&self.data);
+                        self.vps_panel.deploy_logs.clear();
+                        self.status_message = s.vps_deployed.to_string();
+                    }
+                    Err(err) => {
+                        if err.contains("HOST_KEY_MISMATCH:") {
+                            self.vps_panel.host_key_mismatch = Some((srv_id, err.clone()));
+                        }
+                        self.status_message = format!("{}: {err}", s.vps_deploy_failed);
+                        self.vps_panel.deploy_logs.push(format!("[ERROR] {err}"));
+                    }
+                }
+                Task::none()
+            }
+            VpsMessage::CreateInbound(srv_id) => {
+                let Some(srv) = self.data.vps_servers.iter().find(|s| s.id == srv_id).cloned()
+                else {
+                    return Task::none();
+                };
+                let spec = match self.vps_panel.build_inbound_spec(ru) {
+                    Ok(sp) => sp,
+                    Err(err) => {
+                        self.status_message = err;
+                        return Task::none();
+                    }
+                };
+                if srv.inbounds.iter().any(|i| i.port == spec.port) {
+                    self.status_message = if ru {
+                        format!("Порт {} уже используется другим Inbound", spec.port)
+                    } else {
+                        format!("Port {} is already used by another Inbound", spec.port)
+                    };
+                    return Task::none();
+                }
+                let open_fw = self.vps_panel.form_firewall;
+                self.vps_panel.is_busy = true;
+                self.status_message = format!("{} ({})...", s.vps_deploying, spec.protocol);
+                Task::perform(
+                    async move {
+                        add_inbound_on_server(&srv, &spec, open_fw)
+                            .await
+                            .map_err(|e| format!("{e:#}"))
+                    },
+                    move |res| Message::Vps(VpsMessage::InboundCreated(srv_id, res)),
+                )
+            }
+            VpsMessage::InboundCreated(srv_id, res) => {
+                self.vps_panel.is_busy = false;
+                self.vps_panel.busy_label = None;
+                self.vps_panel.busy_label = None;
+                match res {
+                    Ok(inbound) => {
+                        if let Some(srv) = self.data.vps_servers.iter_mut().find(|s| s.id == srv_id)
+                        {
+                            srv.inbounds.push(inbound);
+                        }
+                        let _ = self.storage.save(&self.data);
+                        self.vps_panel.show_add_inbound = false;
+                        self.status_message = s.vps_inbound_created.to_string();
+                        return self.handle_vps_message(VpsMessage::RefreshStatus(srv_id));
+                    }
+                    Err(err) => {
+                        if err.contains("HOST_KEY_MISMATCH:") {
+                            self.vps_panel.host_key_mismatch = Some((srv_id, err.clone()));
+                        }
+                        self.status_message = format!("{}: {err}", s.vps_inbound_failed);
+                    }
+                }
+                Task::none()
+            }
+            VpsMessage::UpdateInbound(srv_id, ib_id) => {
+                let Some(srv) = self.data.vps_servers.iter().find(|s| s.id == srv_id).cloned()
+                else {
+                    return Task::none();
+                };
+                let spec = match self.vps_panel.build_inbound_spec(ru) {
+                    Ok(sp) => sp,
+                    Err(err) => {
+                        self.status_message = err;
+                        return Task::none();
+                    }
+                };
+                let open_fw = self.vps_panel.form_firewall;
+                self.vps_panel.is_busy = true;
+                self.vps_panel.busy_label = Some(if ru {
+                    "Применение изменений Inbound...".to_string()
+                } else {
+                    "Updating Inbound...".to_string()
+                });
+                Task::perform(
+                    async move {
+                        update_inbound_on_server(&srv, ib_id, &spec, open_fw)
+                            .await
+                            .map_err(|e| format!("{e:#}"))
+                    },
+                    move |res| Message::Vps(VpsMessage::InboundUpdated(srv_id, res)),
+                )
+            }
+            VpsMessage::InboundUpdated(srv_id, res) => {
+                self.vps_panel.is_busy = false;
+                self.vps_panel.busy_label = None;
+                self.vps_panel.busy_label = None;
+                match res {
+                    Ok(updated_inbounds) => {
+                        if let Some(srv) = self.data.vps_servers.iter_mut().find(|s| s.id == srv_id)
+                        {
+                            srv.inbounds = updated_inbounds;
+                        }
+                        let _ = self.storage.save(&self.data);
+                        self.vps_panel.show_add_inbound = false;
+                        self.vps_panel.editing_inbound_id = None;
+                        self.status_message = s.vps_inbound_updated.to_string();
+                        return self.handle_vps_message(VpsMessage::RefreshStatus(srv_id));
+                    }
+                    Err(err) => {
+                        if err.contains("HOST_KEY_MISMATCH:") {
+                            self.vps_panel.host_key_mismatch = Some((srv_id, err.clone()));
+                        }
+                        self.status_message = format!("{}: {err}", s.vps_inbound_failed);
+                    }
+                }
+                Task::none()
+            }
+            VpsMessage::RegenerateRealityKeys(srv_id, ib_id) => {
+                let Some(srv) = self.data.vps_servers.iter().find(|s| s.id == srv_id).cloned()
+                else {
+                    return Task::none();
+                };
+                self.vps_panel.is_busy = true;
+                self.vps_panel.busy_label = Some(if ru {
+                    "Генерация новых ключей REALITY...".to_string()
+                } else {
+                    "Rotating REALITY keys...".to_string()
+                });
+                Task::perform(
+                    async move {
+                        regenerate_reality_keys(&srv, ib_id)
+                            .await
+                            .map_err(|e| format!("{e:#}"))
+                    },
+                    move |res| Message::Vps(VpsMessage::ConfigSynced(srv_id, res)),
+                )
+            }
+            VpsMessage::UpgradeXray(srv_id) => {
+                let Some(srv) = self.data.vps_servers.iter().find(|s| s.id == srv_id).cloned()
+                else {
+                    return Task::none();
+                };
+                let target_ver = self.data.settings.active_core_version.clone();
+                self.vps_panel.is_busy = true;
+                self.vps_panel.busy_label = Some(s.vps_upgrading.to_string());
+                self.status_message = s.vps_upgrading.to_string();
+                Task::perform(
+                    async move {
+                        upgrade_xray_on_server(&srv, target_ver.as_deref())
+                            .await
+                            .map_err(|e| format!("{e:#}"))
+                    },
+                    move |res| Message::Vps(VpsMessage::XrayUpgraded(srv_id, res)),
+                )
+            }
+            VpsMessage::XrayUpgraded(srv_id, res) => {
+                self.vps_panel.is_busy = false;
+                self.vps_panel.busy_label = None;
+                self.vps_panel.busy_label = None;
+                match res {
+                    Ok(status) => {
+                        if let Some(srv) = self.data.vps_servers.iter_mut().find(|v| v.id == srv_id)
+                        {
+                            srv.xray_installed = status.xray_installed;
+                            srv.xray_version = status.xray_version.clone();
+                            srv.os_info = status.os_name.clone();
+                            srv.last_status = Some(status);
+                        }
+                        let _ = self.storage.save(&self.data);
+                        self.status_message = s.vps_upgraded.to_string();
+                    }
+                    Err(err) => {
+                        self.status_message = format!("{}: {err}", s.status_error_prefix);
+                    }
+                }
+                Task::none()
+            }
+            VpsMessage::RequestDelete(target) => {
+                self.vps_panel.confirm_delete = Some(target);
+                Task::none()
+            }
+            VpsMessage::CancelDelete => {
+                self.vps_panel.confirm_delete = None;
+                Task::none()
+            }
+            VpsMessage::ConfirmDelete(target) => {
+                self.vps_panel.confirm_delete = None;
+                match target {
+                    DeleteTarget::Server(srv_id) => {
+                        self.data.vps_servers.retain(|v| v.id != srv_id);
+                        if self.vps_panel.selected_server_id == Some(srv_id) {
+                            self.vps_panel.selected_server_id =
+                                self.data.vps_servers.first().map(|v| v.id);
+                        }
+                        let _ = self.storage.save(&self.data);
+                        self.status_message = s.vps_deleted.to_string();
+                        Task::none()
+                    }
+                    DeleteTarget::Inbound(srv_id, ib_id) => {
+                        let Some(mut srv_clone) =
+                            self.data.vps_servers.iter().find(|v| v.id == srv_id).cloned()
+                        else {
+                            return Task::none();
+                        };
+                        srv_clone.inbounds.retain(|i| i.id != ib_id);
+                        self.vps_panel.is_busy = true;
+                        Task::perform(
+                            async move {
+                                sync_server_config(&srv_clone)
+                                    .await
+                                    .map_err(|e| e.to_string())
+                            },
+                            move |res| Message::Vps(VpsMessage::ConfigSynced(srv_id, res)),
+                        )
+                    }
+                    DeleteTarget::Client(srv_id, ib_id, cl_id) => {
+                        let Some(mut srv_clone) =
+                            self.data.vps_servers.iter().find(|v| v.id == srv_id).cloned()
+                        else {
+                            return Task::none();
+                        };
+                        if let Some(ib) = srv_clone.inbounds.iter_mut().find(|i| i.id == ib_id) {
+                            ib.clients.retain(|c| c.id != cl_id);
+                        }
+                        self.vps_panel.is_busy = true;
+                        Task::perform(
+                            async move {
+                                sync_server_config(&srv_clone)
+                                    .await
+                                    .map_err(|e| e.to_string())
+                            },
+                            move |res| Message::Vps(VpsMessage::ConfigSynced(srv_id, res)),
+                        )
+                    }
+                }
+            }
+            VpsMessage::RefreshStatus(srv_id) => {
+                let Some(srv) = self.data.vps_servers.iter().find(|s| s.id == srv_id).cloned()
+                else {
+                    return Task::none();
+                };
+                self.vps_panel.is_busy = true;
+                Task::perform(
+                    async move {
+                        fetch_vps_status_and_stats(&srv)
+                            .await
+                            .map_err(|e| format!("{e:#}"))
+                    },
+                    move |res| Message::Vps(VpsMessage::StatusFetched(srv_id, res)),
+                )
+            }
+            VpsMessage::StatusFetched(srv_id, res) => {
+                self.vps_panel.is_busy = false;
+                self.vps_panel.busy_label = None;
+                match res {
+                    Ok((status, stats, maybe_inbounds, fp)) => {
+                        self.vps_panel.host_key_mismatch = None;
+                        if let Some(srv) = self.data.vps_servers.iter_mut().find(|s| s.id == srv_id)
+                        {
+                            if srv.host_key_fingerprint.is_none() {
+                                srv.host_key_fingerprint = fp;
+                            }
+                            srv.xray_installed = status.xray_installed;
+                            srv.xray_version = status.xray_version.clone();
+                            srv.os_info = status.os_name.clone();
+                            srv.last_status = Some(status);
+                            if let Some(remote_inbounds) = maybe_inbounds {
+                                srv.inbounds = remote_inbounds;
+                            }
+                            for ib in &mut srv.inbounds {
+                                for cl in &mut ib.clients {
+                                    let unique_key = client_xray_email(cl);
+                                    if let Some((up, down)) =
+                                        stats.get(&unique_key).or_else(|| stats.get(&cl.name))
+                                    {
+                                        cl.up_bytes = *up;
+                                        cl.down_bytes = *down;
+                                    }
+                                }
+                            }
+                        }
+                        let _ = self.storage.save(&self.data);
+                        self.status_message = s.vps_status_updated.to_string();
+                    }
+                    Err(err) => {
+                        if err.contains("HOST_KEY_MISMATCH:") {
+                            self.vps_panel.host_key_mismatch = Some((srv_id, err.clone()));
+                        }
+                        self.status_message = format!("{}: {err}", s.vps_status_failed);
+                    }
+                }
+                Task::none()
+            }
+            VpsMessage::TrustNewHostKey(srv_id) => {
+                if let Some(srv) = self.data.vps_servers.iter_mut().find(|v| v.id == srv_id) {
+                    srv.host_key_fingerprint = None;
+                }
+                self.vps_panel.host_key_mismatch = None;
+                let _ = self.storage.save(&self.data);
+                self.handle_vps_message(VpsMessage::RefreshStatus(srv_id))
+            }
+            VpsMessage::ControlService(srv_id, action) => {
+                let Some(srv) = self.data.vps_servers.iter().find(|s| s.id == srv_id).cloned()
+                else {
+                    return Task::none();
+                };
+                self.vps_panel.is_busy = true;
+                Task::perform(
+                    async move {
+                        control_xray_service(&srv, action)
+                            .await
+                            .map_err(|e| e.to_string())
+                    },
+                    move |res| Message::Vps(VpsMessage::ServiceControlled(srv_id, res)),
+                )
+            }
+            VpsMessage::ServiceControlled(srv_id, res) => {
+                self.vps_panel.is_busy = false;
+                self.vps_panel.busy_label = None;
+                match res {
+                    Ok(()) => self.handle_vps_message(VpsMessage::RefreshStatus(srv_id)),
+                    Err(err) => {
+                        self.status_message = format!("{}: {err}", s.vps_config_sync_failed);
+                        Task::none()
+                    }
+                }
+            }
+            VpsMessage::FetchLogs(srv_id) => {
+                let Some(srv) = self.data.vps_servers.iter().find(|s| s.id == srv_id).cloned()
+                else {
+                    return Task::none();
+                };
+                self.vps_panel.is_busy = true;
+                Task::perform(
+                    async move { fetch_xray_logs(&srv, 120).await.map_err(|e| e.to_string()) },
+                    |res| Message::Vps(VpsMessage::LogsFetched(res)),
+                )
+            }
+            VpsMessage::LogsFetched(res) => {
+                self.vps_panel.is_busy = false;
+                self.vps_panel.busy_label = None;
+                match res {
+                    Ok(logs) => {
+                        self.vps_panel.remote_logs = Some(logs);
+                        return operation::snap_to(
+                            self.vps_panel.remote_logs_scroll_id.clone(),
+                            scrollable::RelativeOffset::END,
+                        );
+                    }
+                    Err(err) => self.status_message = format!("{}: {err}", s.status_error_prefix),
+                }
+                Task::none()
+            }
+            VpsMessage::CloseLogs => {
+                self.vps_panel.remote_logs = None;
+                Task::none()
+            }
+            VpsMessage::NewClientNameChanged(ib_id, v) => {
+                self.vps_panel.new_client_names.insert(ib_id, v);
+                Task::none()
+            }
+            VpsMessage::NewClientLimitChanged(ib_id, v) => {
+                self.vps_panel.new_client_limits.insert(ib_id, v);
+                Task::none()
+            }
+            VpsMessage::NewClientDaysChanged(ib_id, v) => {
+                self.vps_panel.new_client_days.insert(ib_id, v);
+                Task::none()
+            }
+            VpsMessage::AddClient(srv_id, ib_id) => {
+                let name = self
+                    .vps_panel
+                    .new_client_names
+                    .get(&ib_id)
+                    .map(|n| n.trim().to_string())
+                    .unwrap_or_default();
+                if name.is_empty() {
+                    return Task::none();
+                }
+                let limit_gb = self
+                    .vps_panel
+                    .new_client_limits
+                    .get(&ib_id)
+                    .and_then(|v| v.trim().parse::<u64>().ok())
+                    .filter(|&g| g > 0);
+                let expire_at = self
+                    .vps_panel
+                    .new_client_days
+                    .get(&ib_id)
+                    .and_then(|v| v.trim().parse::<i64>().ok())
+                    .filter(|&d| d > 0)
+                    .map(|d| Utc::now() + ChronoDuration::days(d));
+                let Some(mut srv_clone) =
+                    self.data.vps_servers.iter().find(|v| v.id == srv_id).cloned()
+                else {
+                    return Task::none();
+                };
+                if let Some(ib) = srv_clone.inbounds.iter_mut().find(|i| i.id == ib_id) {
+                    let cred = match ib.protocol {
+                        Protocol::Vless | Protocol::Vmess => Uuid::new_v4().to_string(),
+                        Protocol::Trojan | Protocol::Shadowsocks => {
+                            Uuid::new_v4().simple().to_string()[..16].to_string()
+                        }
+                    };
+                    let flow = if ib.protocol == Protocol::Vless
+                        && matches!(ib.transport, rsxray_core::models::Transport::Tcp { .. })
+                        && ib.reality.is_some()
+                    {
+                        Some("xtls-rprx-vision".to_string())
+                    } else {
+                        None
+                    };
+                    ib.clients.push(ServerClient {
+                        id: Uuid::new_v4(),
+                        name,
+                        credential: cred,
+                        flow,
+                        enabled: true,
+                        limit_gb,
+                        expire_at,
+                        up_bytes: 0,
+                        down_bytes: 0,
+                    });
+                }
+                self.vps_panel.new_client_names.remove(&ib_id);
+                self.vps_panel.new_client_limits.remove(&ib_id);
+                self.vps_panel.new_client_days.remove(&ib_id);
+                self.vps_panel.is_busy = true;
+                self.vps_panel.busy_label = Some(if ru {
+                    "Синхронизация конфигурации с VPS...".to_string()
+                } else {
+                    "Syncing config with VPS...".to_string()
+                });
+                Task::perform(
+                    async move {
+                        sync_server_config(&srv_clone)
+                            .await
+                            .map_err(|e| e.to_string())
+                    },
+                    move |res| Message::Vps(VpsMessage::ConfigSynced(srv_id, res)),
+                )
+            }
+            VpsMessage::ToggleClientEnabled(srv_id, ib_id, cl_id) => {
+                let Some(mut srv_clone) =
+                    self.data.vps_servers.iter().find(|v| v.id == srv_id).cloned()
+                else {
+                    return Task::none();
+                };
+                if let Some(ib) = srv_clone.inbounds.iter_mut().find(|i| i.id == ib_id) {
+                    if let Some(cl) = ib.clients.iter_mut().find(|c| c.id == cl_id) {
+                        cl.enabled = !cl.enabled;
+                    }
+                }
+                self.vps_panel.is_busy = true;
+                Task::perform(
+                    async move {
+                        sync_server_config(&srv_clone)
+                            .await
+                            .map_err(|e| e.to_string())
+                    },
+                    move |res| Message::Vps(VpsMessage::ConfigSynced(srv_id, res)),
+                )
+            }
+            VpsMessage::ConfigSynced(srv_id, res) => {
+                self.vps_panel.is_busy = false;
+                self.vps_panel.busy_label = None;
+                self.vps_panel.busy_label = None;
+                match res {
+                    Ok(updated_inbounds) => {
+                        if let Some(srv) = self.data.vps_servers.iter_mut().find(|v| v.id == srv_id)
+                        {
+                            srv.inbounds = updated_inbounds;
+                        }
+                        let _ = self.storage.save(&self.data);
+                        self.status_message = s.vps_config_synced.to_string();
+                        return self.handle_vps_message(VpsMessage::RefreshStatus(srv_id));
+                    }
+                    Err(err) => {
+                        if err.contains("HOST_KEY_MISMATCH:") {
+                            self.vps_panel.host_key_mismatch = Some((srv_id, err.clone()));
+                        }
+                        self.status_message = format!("{}: {err}", s.vps_config_sync_failed);
+                    }
+                }
+                Task::none()
+            }
+            VpsMessage::CopyClientUri(uri) => {
+                if let Ok(mut cb) = arboard::Clipboard::new() {
+                    let _ = cb.set_text(uri);
+                    self.status_message = s.vps_uri_copied.to_string();
+                }
+                Task::none()
+            }
+            VpsMessage::ToggleClientConnection {
+                client_id,
+                uri,
+                node,
+            } => {
+                if self
+                    .vps_panel
+                    .connection_preview
+                    .as_ref()
+                    .is_some_and(|p| p.client_id == client_id)
+                {
+                    self.vps_panel.connection_preview = None;
+                } else if let Some(qr_svg) = VpsPanelState::generate_qr_svg(&uri) {
+                    self.vps_panel.connection_preview = Some(ClientConnectionPreview {
+                        client_id,
+                        uri,
+                        node,
+                        qr_svg,
+                    });
+                }
+                Task::none()
+            }
+            VpsMessage::CloseConnectionPreview => {
+                self.vps_panel.connection_preview = None;
+                Task::none()
+            }
+            VpsMessage::AddClientToLocal(node) => {
+                let already_exists = self.data.nodes.iter().any(|n| {
+                    n.server == node.server
+                        && n.port == node.port
+                        && n.credential == node.credential
+                });
+                if already_exists {
+                    self.status_message = s.vps_client_exists.to_string();
+                } else {
+                    self.data.nodes.push(node);
+                    let _ = self.storage.save(&self.data);
+                    self.status_message = s.vps_client_added.to_string();
+                }
+                Task::none()
+            }
         }
     }
 
@@ -1080,8 +1947,11 @@ impl App {
         let sidebar = self.view_sidebar();
         let content = match self.tab {
             Tab::Dashboard => self.view_dashboard(),
-            Tab::Servers => self.view_servers(),
             Tab::Cores => self.view_cores(),
+            Tab::VpsPanel => self
+                .vps_panel
+                .view(&self.data.vps_servers, self.data.settings.language)
+                .map(Message::Vps),
             Tab::Logs => self.view_logs(),
         };
 
@@ -1090,9 +1960,17 @@ impl App {
             container(content)
                 .width(Length::Fill)
                 .height(Length::Fill)
-                .padding(24)
+                .padding(18)
         ]
         .height(Length::Fill);
+
+        let status_single_line = self
+            .status_message
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
 
         let s = i18n::tr(self.data.settings.language);
         let status_bar = container(
@@ -1102,25 +1980,31 @@ impl App {
                 } else {
                     s.status_disconnected
                 })
-                .size(13)
+                .size(12)
                 .color(if self.is_connected {
                     Color::from_rgb(0.25, 0.85, 0.45)
                 } else {
                     Color::from_rgb(0.6, 0.6, 0.65)
                 }),
-                Space::new().width(12),
-                text(&self.status_message).size(13).width(Length::Fill),
+                Space::new().width(8),
+                container(
+                    text(status_single_line)
+                        .size(12)
+                        .wrapping(text::Wrapping::None)
+                )
+                .width(Length::Fill)
+                .clip(true),
                 text(format!(
-                    "SOCKS5: 127.0.0.1:{} | HTTP: 127.0.0.1:{}",
+                    "SOCKS5: {} • HTTP: {}",
                     self.data.settings.socks_port, self.data.settings.http_port
                 ))
-                .size(12)
+                .size(11)
                 .color(Color::from_rgb(0.55, 0.58, 0.65)),
             ]
             .spacing(8)
             .align_y(Alignment::Center),
         )
-        .padding([8, 16])
+        .padding([7, 14])
         .width(Length::Fill)
         .style(|_| container::Style {
             background: Some(Background::Color(Color::from_rgb(0.08, 0.09, 0.11))),
@@ -1172,7 +2056,7 @@ impl App {
                     .color(Color::from_rgb(0.5, 0.55, 0.65)),
                 Space::new().height(20),
                 nav_btn(icons::ICON_HOME, s.nav_dashboard, Tab::Dashboard),
-                nav_btn(icons::ICON_LAYERS, s.nav_servers, Tab::Servers),
+                nav_btn(icons::ICON_SERVER, s.nav_vps, Tab::VpsPanel),
                 nav_btn(icons::ICON_CPU, s.nav_cores, Tab::Cores),
                 nav_btn(icons::ICON_TERMINAL, s.nav_logs, Tab::Logs),
                 Space::new().height(Length::Fill),
@@ -1188,9 +2072,9 @@ impl App {
             ]
             .spacing(8),
         )
-        .width(185)
+        .width(168)
         .height(Length::Fill)
-        .padding(16)
+        .padding(14)
         .style(|_| container::Style {
             background: Some(Background::Color(Color::from_rgb(0.10, 0.11, 0.14))),
             border: Border {
@@ -1214,15 +2098,15 @@ impl App {
 
         let node_card = match active_node {
             Some(node) => column![
-                text(&node.name).size(18),
+                text(&node.name).size(17),
                 text(format!("{} • {}:{}", node.protocol, node.server, node.port))
-                    .size(13)
+                    .size(12)
                     .color(Color::from_rgb(0.6, 0.65, 0.72)),
             ],
             None => column![
-                text(s.no_server_selected).size(18),
+                text(s.no_server_selected).size(17),
                 text(s.go_to_servers_hint)
-                    .size(13)
+                    .size(12)
                     .color(Color::from_rgb(0.6, 0.65, 0.72)),
             ],
         };
@@ -1256,15 +2140,6 @@ impl App {
         let active_conn_label =
             i18n::connection_mode_label(lang, self.data.settings.connection_mode).to_string();
 
-        let server_options: Vec<String> = self
-            .data
-            .nodes
-            .iter()
-            .map(|n| format!("{} ({})", n.name, n.protocol))
-            .collect();
-        let active_server_option =
-            active_node.map(|n| format!("{} ({})", n.name, n.protocol));
-
         let session_str = match self.connected_at {
             Some(t) => {
                 let sec = t.elapsed().as_secs();
@@ -1284,56 +2159,34 @@ impl App {
             .map(|ms| format!("{ms} ms"))
             .unwrap_or_else(|| "—".to_string());
 
-        let telemetry_row: Element<'_, Message> = if self.is_connected {
-            container(
-                row![
-                    column![
-                        text(s.label_session)
-                            .size(11)
-                            .color(Color::from_rgb(0.55, 0.58, 0.65)),
-                        text(session_str).size(15),
-                    ]
-                    .spacing(2),
-                    column![
-                        text(s.label_speed)
-                            .size(11)
-                            .color(Color::from_rgb(0.55, 0.58, 0.65)),
-                        text(speed_str).size(15),
-                    ]
-                    .spacing(2)
-                    .width(Length::Fill),
-                    text(url_test_str)
-                        .size(14)
-                        .color(Color::from_rgb(0.45, 0.85, 0.55)),
-                    icon_tooltip(
-                        button(icons::render(
-                            icons::ICON_ACTIVITY,
-                            15.0,
-                            Color::from_rgb(0.86, 0.90, 0.96),
-                        ))
-                        .style(dark_surface_button)
-                        .padding([7, 10])
-                        .on_press(Message::RunUrlTest),
-                        s.btn_url_test,
-                    ),
-                ]
-                .spacing(20)
-                .align_y(Alignment::Center),
-            )
-            .padding(14)
-            .width(Length::Fill)
-            .style(|_| container::Style {
-                background: Some(Background::Color(Color::from_rgb(0.11, 0.13, 0.17))),
-                border: Border {
-                    color: Color::from_rgb(0.20, 0.24, 0.30),
-                    width: 1.0,
-                    radius: 8.0.into(),
-                },
-                ..Default::default()
-            })
+        let inline_telemetry: Element<'_, Message> = if self.is_connected {
+            row![
+                text(session_str)
+                    .size(13)
+                    .color(Color::from_rgb(0.75, 0.80, 0.88)),
+                text(speed_str)
+                    .size(13)
+                    .color(Color::from_rgb(0.75, 0.80, 0.88)),
+                text(url_test_str)
+                    .size(13)
+                    .color(Color::from_rgb(0.45, 0.85, 0.55)),
+                icon_tooltip(
+                    button(icons::render(
+                        icons::ICON_ACTIVITY,
+                        14.0,
+                        Color::from_rgb(0.86, 0.90, 0.96),
+                    ))
+                    .style(dark_surface_button)
+                    .padding([6, 9])
+                    .on_press(Message::RunUrlTest),
+                    s.btn_url_test,
+                ),
+            ]
+            .spacing(12)
+            .align_y(Alignment::Center)
             .into()
         } else {
-            Space::new().height(0).into()
+            Space::new().width(0).into()
         };
 
         let needs_admin_for_tun = self.data.settings.connection_mode == ConnectionMode::Tun
@@ -1343,26 +2196,26 @@ impl App {
         let primary_action_btn: Element<'_, Message> = if needs_admin_for_tun {
             button(
                 row![
-                    icons::render(icons::ICON_SHIELD_ALERT, 17.0, Color::WHITE),
-                    text(s.btn_restart_admin).size(16),
+                    icons::render(icons::ICON_SHIELD_ALERT, 16.0, Color::WHITE),
+                    text(s.btn_restart_admin).size(14),
                 ]
                 .spacing(8)
                 .align_y(Alignment::Center),
             )
-            .padding([12, 24])
+            .padding([10, 18])
             .style(button::danger)
             .on_press(Message::RestartAsAdmin)
             .into()
         } else {
             button(
                 row![
-                    icons::render(icons::ICON_POWER, 17.0, Color::WHITE),
-                    text(connect_label).size(16),
+                    icons::render(icons::ICON_POWER, 16.0, Color::WHITE),
+                    text(connect_label).size(14),
                 ]
                 .spacing(8)
                 .align_y(Alignment::Center),
             )
-            .padding([12, 24])
+            .padding([10, 20])
             .style(move |theme, status| {
                 if self.is_connected {
                     button::danger(theme, status)
@@ -1379,28 +2232,28 @@ impl App {
                 row![
                     icons::render(
                         icons::ICON_SHIELD_ALERT,
-                        20.0,
+                        18.0,
                         Color::from_rgb(0.98, 0.72, 0.25),
                     ),
                     column![
                         text(s.tun_admin_banner_title)
-                            .size(13)
+                            .size(12)
                             .color(Color::from_rgb(0.98, 0.85, 0.55)),
                         text(s.tun_admin_banner_desc)
-                            .size(12)
+                            .size(11)
                             .color(Color::from_rgb(0.76, 0.78, 0.84)),
                     ]
                     .spacing(2)
                     .width(Length::Fill),
                     button(text(s.btn_switch_system_proxy).size(12))
-                        .padding([7, 12])
+                        .padding([6, 10])
                         .style(dark_surface_button)
                         .on_press(Message::SelectConnectionMode(ConnectionMode::SystemProxy)),
                 ]
-                .spacing(12)
+                .spacing(10)
                 .align_y(Alignment::Center),
             )
-            .padding([12, 16])
+            .padding([10, 14])
             .width(Length::Fill)
             .style(|_| container::Style {
                 background: Some(Background::Color(Color::from_rgb(0.20, 0.14, 0.10))),
@@ -1416,130 +2269,148 @@ impl App {
             Space::new().height(0).into()
         };
 
-        scrollable(
+        let controls_row = row![
             column![
-                text(s.dashboard_title).size(24),
-                container(
-                    row![
-                        node_card.spacing(4).width(Length::Fill),
-                        primary_action_btn,
-                    ]
-                    .spacing(16)
-                    .align_y(Alignment::Center)
-                )
-                .padding(20)
-                .width(Length::Fill)
-                .style(|_| container::Style {
-                    background: Some(Background::Color(Color::from_rgb(0.13, 0.14, 0.18))),
-                    border: Border {
-                        color: Color::from_rgb(0.22, 0.25, 0.30),
-                        width: 1.0,
-                        radius: 8.0.into(),
-                    },
-                    ..Default::default()
-                }),
-                admin_banner,
-                telemetry_row,
+                text(s.label_connection_mode)
+                    .size(11)
+                    .color(Color::from_rgb(0.55, 0.60, 0.68)),
                 row![
-                    column![
-                        text(s.label_quick_server).size(13),
-                        pick_list(
-                            server_options,
-                            active_server_option,
-                            Message::QuickSelectNode,
-                        )
-                        .placeholder(s.no_server_selected)
-                        .width(250),
-                    ]
-                    .spacing(6),
-                    column![
-                        text(s.label_active_core).size(13),
-                        pick_list(
-                            core_versions,
-                            self.data.settings.active_core_version.clone(),
-                            Message::SelectCoreVersion,
-                        )
-                        .placeholder(s.placeholder_no_core)
-                        .width(200),
-                    ]
-                    .spacing(6),
-                    column![
-                        text(s.label_routing_mode).size(13),
-                        pick_list(routing_modes, Some(active_routing_label), move |label| {
-                            let mode = if label == "Global Proxy" || label == "Весь трафик" {
-                                RoutingMode::GlobalProxy
-                            } else {
-                                RoutingMode::BypassLanAndRu
-                            };
-                            Message::SelectRoutingMode(mode)
-                        })
-                        .width(240),
-                    ]
-                    .spacing(6),
-                    column![
-                        text(s.label_connection_mode).size(13),
-                        row![
-                            pick_list(conn_modes, Some(active_conn_label), move |label| {
-                                let mode = if label.contains("TUN") {
-                                    ConnectionMode::Tun
-                                } else if label.contains("Local") || label.contains("локальный") {
-                                    ConnectionMode::LocalOnly
-                                } else {
-                                    ConnectionMode::SystemProxy
-                                };
-                                Message::SelectConnectionMode(mode)
-                            })
-                            .width(220),
-                            tooltip(
-                                container(icons::render(
-                                    icons::ICON_HELP,
-                                    16.0,
-                                    Color::from_rgb(0.70, 0.75, 0.84),
-                                ))
-                                .padding([7, 9])
-                                .style(|_| container::Style {
-                                    background: Some(Background::Color(Color::from_rgb(
-                                        0.16, 0.19, 0.25,
-                                    ))),
-                                    border: Border {
-                                        color: Color::from_rgb(0.24, 0.28, 0.36),
-                                        width: 1.0,
-                                        radius: 6.0.into(),
-                                    },
-                                    ..Default::default()
-                                }),
-                                container(text(s.help_connection_modes).size(12).width(340))
-                                    .padding(10)
-                                    .style(|_| container::Style {
-                                        background: Some(Background::Color(Color::from_rgb(
-                                            0.09, 0.11, 0.15,
-                                        ))),
-                                        border: Border {
-                                            color: Color::from_rgb(0.26, 0.32, 0.42),
-                                            width: 1.0,
-                                            radius: 6.0.into(),
-                                        },
-                                        ..Default::default()
-                                    }),
-                                tooltip::Position::Bottom,
-                            ),
-                        ]
+                    pick_list(conn_modes, Some(active_conn_label), move |label| {
+                        let mode = if label.contains("TUN") {
+                            ConnectionMode::Tun
+                        } else if label.contains("Local") || label.contains("локальный") {
+                            ConnectionMode::LocalOnly
+                        } else {
+                            ConnectionMode::SystemProxy
+                        };
+                        Message::SelectConnectionMode(mode)
+                    })
+                    .width(175),
+                    tooltip(
+                        container(icons::render(
+                            icons::ICON_HELP,
+                            14.0,
+                            Color::from_rgb(0.70, 0.75, 0.84),
+                        ))
+                        .width(28)
+                        .height(28)
+                        .align_x(Alignment::Center)
                         .align_y(Alignment::Center)
-                        .spacing(8),
-                    ]
-                    .spacing(6),
+                        .style(|_| container::Style {
+                            background: Some(Background::Color(Color::from_rgb(0.16, 0.19, 0.25))),
+                            border: Border {
+                                color: Color::from_rgb(0.24, 0.28, 0.36),
+                                width: 1.0,
+                                radius: 6.0.into(),
+                            },
+                            ..Default::default()
+                        }),
+                        container(text(s.help_connection_modes).size(12).width(320))
+                            .padding(10)
+                            .style(|_| container::Style {
+                                background: Some(Background::Color(Color::from_rgb(0.09, 0.11, 0.15))),
+                                border: Border {
+                                    color: Color::from_rgb(0.26, 0.32, 0.42),
+                                    width: 1.0,
+                                    radius: 6.0.into(),
+                                },
+                                ..Default::default()
+                            }),
+                        tooltip::Position::Bottom,
+                    ),
                 ]
-                .spacing(20)
-                .wrap(),
+                .spacing(6)
+                .align_y(Alignment::Center),
             ]
-            .spacing(18)
-            .width(Length::Fill),
+            .spacing(4),
+            column![
+                text(s.label_routing_mode)
+                    .size(11)
+                    .color(Color::from_rgb(0.55, 0.60, 0.68)),
+                pick_list(routing_modes, Some(active_routing_label), move |label| {
+                    let mode = if label == "Global Proxy" || label == "Весь трафик" {
+                        RoutingMode::GlobalProxy
+                    } else {
+                        RoutingMode::BypassLanAndRu
+                    };
+                    Message::SelectRoutingMode(mode)
+                })
+                .width(185),
+            ]
+            .spacing(4),
+            column![
+                text(s.label_active_core)
+                    .size(11)
+                    .color(Color::from_rgb(0.55, 0.60, 0.68)),
+                pick_list(
+                    core_versions,
+                    self.data.settings.active_core_version.clone(),
+                    Message::SelectCoreVersion,
+                )
+                .placeholder(s.placeholder_no_core)
+                .width(135),
+            ]
+            .spacing(4),
+        ]
+        .spacing(18)
+        .align_y(Alignment::End)
+        .wrap();
+
+        let card_divider = container(Space::new().height(1))
+            .width(Length::Fill)
+            .style(|_| container::Style {
+                background: Some(Background::Color(Color::from_rgb(0.19, 0.22, 0.28))),
+                ..Default::default()
+            });
+
+        let top_card = container(
+            column![
+                row![
+                    node_card.spacing(3).width(Length::Fill),
+                    inline_telemetry,
+                    primary_action_btn,
+                ]
+                .spacing(14)
+                .align_y(Alignment::Center),
+                card_divider,
+                controls_row,
+            ]
+            .spacing(14),
         )
+        .padding([18, 20])
+        .width(Length::Fill)
+        .style(|_| container::Style {
+            background: Some(Background::Color(Color::from_rgb(0.13, 0.14, 0.18))),
+            border: Border {
+                color: Color::from_rgb(0.22, 0.25, 0.30),
+                width: 1.0,
+                radius: 8.0.into(),
+            },
+            ..Default::default()
+        });
+
+        let mut root_col = column![top_card].spacing(14).width(Length::Fill);
+        if needs_admin_for_tun {
+            root_col = root_col.push(admin_banner);
+        }
+        root_col = root_col.push(self.view_profiles_section());
+
+        scrollable(
+            root_col.padding(iced::Padding {
+                top: 0.0,
+                right: 16.0,
+                bottom: 0.0,
+                left: 0.0,
+            }),
+        )
+        .direction(scrollable::Direction::Vertical(
+            scrollable::Scrollbar::new().width(6).scroller_width(6),
+        ))
         .height(Length::Fill)
         .into()
     }
 
-    fn view_servers(&self) -> Element<'_, Message> {
+    fn view_profiles_section(&self) -> Element<'_, Message> {
         let s = i18n::tr(self.data.settings.language);
         let ping_label = |secs: u64| -> String {
             if secs == 0 {
@@ -1554,36 +2425,70 @@ impl App {
             .collect();
         let active_ping_label = ping_label(self.data.settings.ping_interval_secs);
 
-        let import_bar = row![
-            text_input(s.import_placeholder, &self.import_input)
-                .on_input(Message::ImportInputChanged)
-                .on_submit(Message::ImportFromInput)
-                .padding(10)
+        let import_bar = column![
+            row![
+                text(if self.data.settings.language == Language::Russian {
+                    "Профили"
+                } else {
+                    "Profiles"
+                })
+                .size(18)
                 .width(Length::Fill),
-            button(
-                row![
-                    icons::render(icons::ICON_PLUS, 15.0, Color::WHITE),
-                    text(s.btn_import).size(14),
-                ]
-                .spacing(6)
-                .align_y(Alignment::Center),
-            )
-            .padding([10, 16])
-            .on_press(Message::ImportFromInput),
-            icon_tooltip(
-                button(icons::render(
-                    icons::ICON_CLIPBOARD,
-                    16.0,
-                    Color::from_rgb(0.86, 0.90, 0.96),
-                ))
-                .style(dark_surface_button)
-                .padding([10, 12])
-                .on_press(Message::PasteAndImport),
-                s.btn_paste_import,
-            ),
+                icon_tooltip(
+                    button(icons::render(
+                        icons::ICON_ACTIVITY,
+                        15.0,
+                        Color::from_rgb(0.86, 0.90, 0.96),
+                    ))
+                    .style(dark_surface_button)
+                    .padding([7, 10])
+                    .on_press(Message::PingAll),
+                    s.btn_ping_all,
+                ),
+                pick_list(ping_options, Some(active_ping_label), move |label| {
+                    let secs = label
+                        .split_whitespace()
+                        .next()
+                        .and_then(|n| n.parse::<u64>().ok())
+                        .unwrap_or(0);
+                    Message::SelectPingInterval(secs)
+                })
+                .width(84),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+            row![
+                text_input(s.import_placeholder, &self.import_input)
+                    .on_input(Message::ImportInputChanged)
+                    .on_submit(Message::ImportFromInput)
+                    .padding(9)
+                    .width(Length::Fill),
+                button(
+                    row![
+                        icons::render(icons::ICON_PLUS, 14.0, Color::WHITE),
+                        text(s.btn_import).size(13),
+                    ]
+                    .spacing(6)
+                    .align_y(Alignment::Center),
+                )
+                .padding([9, 14])
+                .on_press(Message::ImportFromInput),
+                icon_tooltip(
+                    button(icons::render(
+                        icons::ICON_CLIPBOARD,
+                        15.0,
+                        Color::from_rgb(0.86, 0.90, 0.96),
+                    ))
+                    .style(dark_surface_button)
+                    .padding([9, 11])
+                    .on_press(Message::PasteAndImport),
+                    s.btn_paste_import,
+                ),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
         ]
-        .spacing(8)
-        .align_y(Alignment::Center);
+        .spacing(10);
 
         let mut groups: Vec<Element<'_, Message>> = Vec::new();
 
@@ -1761,55 +2666,13 @@ impl App {
             .width(Length::Fill)
             .into()
         } else {
-            scrollable(
-                column(groups)
-                    .spacing(12)
-                    .padding(iced::Padding {
-                        top: 0.0,
-                        right: 12.0,
-                        bottom: 0.0,
-                        left: 0.0,
-                    }),
-            )
-            .height(Length::Fill)
-            .into()
+            column(groups).spacing(12).width(Length::Fill).into()
         };
 
-        column![
-            row![
-                text(s.servers_title).size(24).width(Length::Fill),
-                icon_tooltip(
-                    button(icons::render(
-                        icons::ICON_ACTIVITY,
-                        15.0,
-                        Color::from_rgb(0.86, 0.90, 0.96),
-                    ))
-                    .style(dark_surface_button)
-                    .padding([7, 10])
-                    .on_press(Message::PingAll),
-                    s.btn_ping_all,
-                ),
-                text(s.label_auto_ping)
-                    .size(13)
-                    .color(Color::from_rgb(0.6, 0.65, 0.72)),
-                pick_list(ping_options, Some(active_ping_label), move |label| {
-                    let secs = label
-                        .split_whitespace()
-                        .next()
-                        .and_then(|n| n.parse::<u64>().ok())
-                        .unwrap_or(0);
-                    Message::SelectPingInterval(secs)
-                })
-                .width(86),
-            ]
-            .spacing(10)
-            .align_y(Alignment::Center)
-            .wrap(),
-            import_bar,
-            servers_body,
-        ]
-        .spacing(14)
-        .into()
+        column![import_bar, servers_body]
+            .spacing(12)
+            .width(Length::Fill)
+            .into()
     }
 
     fn view_node_card<'a>(&'a self, node: &'a ProxyNode) -> Element<'a, Message> {
@@ -1852,23 +2715,28 @@ impl App {
         });
 
         let info_button = button(
-            row![
-                active_dot,
-                column![
-                    text(&node.name).size(14),
-                    row![
-                        text(format!("{}:{}", node.server, node.port))
-                            .size(12)
-                            .color(Color::from_rgb(0.56, 0.61, 0.69)),
-                        protocol_badge,
+            container(
+                row![
+                    active_dot,
+                    column![
+                        text(&node.name).size(14),
+                        row![
+                            text(format!("{}:{}", node.server, node.port))
+                                .size(12)
+                                .color(Color::from_rgb(0.56, 0.61, 0.69)),
+                            protocol_badge,
+                        ]
+                        .spacing(8)
+                        .align_y(Alignment::Center),
                     ]
-                    .spacing(8)
-                    .align_y(Alignment::Center),
+                    .spacing(3)
+                    .width(Length::Fill),
                 ]
-                .spacing(3),
-            ]
-            .spacing(10)
-            .align_y(Alignment::Center),
+                .spacing(10)
+                .align_y(Alignment::Center),
+            )
+            .width(Length::Fill)
+            .clip(true),
         )
         .style(|theme, status| {
             let mut st = button::text(theme, status);
@@ -2177,10 +3045,10 @@ impl App {
     }
 }
 
-fn icon_tooltip<'a>(
-    content: impl Into<Element<'a, Message>>,
+fn icon_tooltip<'a, M: 'a>(
+    content: impl Into<Element<'a, M>>,
     tip: &'a str,
-) -> Element<'a, Message> {
+) -> Element<'a, M> {
     tooltip(
         content,
         container(text(tip).size(12))
