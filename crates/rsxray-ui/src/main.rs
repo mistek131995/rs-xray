@@ -26,11 +26,12 @@ use rsxray_core::sysproxy::set_system_proxy;
 use rsxray_core::tun::TunManager;
 use rsxray_core::vps::manager::{
     add_inbound_on_server, control_xray_service, deploy_xray_server, fetch_vps_status_and_stats,
-    fetch_xray_logs, regenerate_reality_keys, sync_server_config, update_inbound_on_server,
-    upgrade_xray_on_server,
+    fetch_xray_logs, regenerate_reality_keys, sync_server_config, uninstall_xray_on_server,
+    update_inbound_on_server, upgrade_xray_on_server,
 };
 use rsxray_core::vps::models::ServerClient;
 use rsxray_core::vps::server_config::{client_xray_email, to_proxy_node};
+use rsxray_core::vps::ssh::invalidate_pooled_session;
 use rsxray_core::xray::config::generate_xray_config;
 use rsxray_core::xray::manager::{
     CoreManager, measure_proxy_url_latency, measure_tcp_latency, query_traffic_stats,
@@ -341,25 +342,22 @@ impl App {
         let data_dir = self.storage.data_dir().to_path_buf();
         Task::perform(
             async move {
-                let mut resolved_ips = Vec::new();
-                if conn_mode == ConnectionMode::Tun {
-                    resolved_ips = rsxray_core::tun::resolve_ipv4(&server_host).await;
-                    if let Some(first_ip) = resolved_ips.first() {
-                        config["dns"] = serde_json::json!({
-                            "hosts": {
-                                server_host.clone(): first_ip
-                            },
-                            "servers": ["1.1.1.1", "8.8.8.8"]
-                        });
-                        if let Some(vnext) = config["outbounds"][0]["settings"]["vnext"].as_array_mut() {
-                            if let Some(first) = vnext.first_mut() {
-                                first["address"] = serde_json::json!(first_ip);
-                            }
+                let resolved_ips = rsxray_core::tun::resolve_ipv4(&server_host).await;
+                if let Some(first_ip) = resolved_ips.first() {
+                    config["dns"] = serde_json::json!({
+                        "hosts": {
+                            server_host.clone(): first_ip
+                        },
+                        "servers": ["1.1.1.1", "8.8.8.8"]
+                    });
+                    if let Some(vnext) = config["outbounds"][0]["settings"]["vnext"].as_array_mut() {
+                        if let Some(first) = vnext.first_mut() {
+                            first["address"] = serde_json::json!(first_ip);
                         }
-                        if let Some(servers) = config["outbounds"][0]["settings"]["servers"].as_array_mut() {
-                            if let Some(first) = servers.first_mut() {
-                                first["address"] = serde_json::json!(first_ip);
-                            }
+                    }
+                    if let Some(servers) = config["outbounds"][0]["settings"]["servers"].as_array_mut() {
+                        if let Some(first) = servers.first_mut() {
+                            first["address"] = serde_json::json!(first_ip);
                         }
                     }
                 }
@@ -429,16 +427,18 @@ impl App {
                 {
                     return self.update(Message::FetchReleases);
                 }
-                if tab == Tab::VpsPanel && !self.vps_panel.is_busy {
+                if tab == Tab::VpsPanel {
                     let target_id = self
                         .vps_panel
                         .selected_server_id
                         .filter(|id| self.data.vps_servers.iter().any(|v| v.id == *id))
                         .or_else(|| self.data.vps_servers.first().map(|v| v.id));
                     if let Some(id) = target_id {
-                        if let Some(srv) = self.data.vps_servers.iter().find(|v| v.id == id) {
-                            if srv.last_status.is_none() {
-                                return self.handle_vps_message(VpsMessage::RefreshStatus(id));
+                        if !self.vps_panel.is_server_busy(id) {
+                            if let Some(srv) = self.data.vps_servers.iter().find(|v| v.id == id) {
+                                if srv.last_status.is_none() {
+                                    return self.handle_vps_message(VpsMessage::RefreshStatus(id));
+                                }
                             }
                         }
                     }
@@ -957,7 +957,7 @@ impl App {
             }
             Message::StatsResult(None) => Task::none(),
             Message::LogLine(line) => {
-                if self.vps_panel.is_busy {
+                if self.vps_panel.wizard_busy || !self.vps_panel.busy_servers.is_empty() {
                     self.vps_panel.deploy_logs.push(line.clone());
                 }
                 self.push_log(line);
@@ -1049,7 +1049,7 @@ impl App {
                 self.vps_panel.confirm_delete = None;
                 self.vps_panel.editing_inbound_id = None;
                 self.vps_panel.show_add_inbound = false;
-                if !self.vps_panel.is_busy {
+                if !self.vps_panel.is_server_busy(id) {
                     if let Some(srv) = self.data.vps_servers.iter().find(|v| v.id == id) {
                         if srv.last_status.is_none() {
                             return self.handle_vps_message(VpsMessage::RefreshStatus(id));
@@ -1204,7 +1204,8 @@ impl App {
                 };
                 opts.xray_version = self.data.settings.active_core_version.clone();
                 self.vps_panel.deploy_logs.clear();
-                self.vps_panel.is_busy = true;
+                self.vps_panel.wizard_busy = true;
+                self.vps_panel.wizard_busy_label = Some(format!("{} {}...", s.vps_deploying, srv.host));
                 self.status_message = format!("{} {}...", s.vps_deploying, srv.host);
                 let log_tx = self.log_tx.clone();
                 let srv_for_task = srv.clone();
@@ -1227,6 +1228,9 @@ impl App {
                 };
                 let srv_id = form_srv.id;
                 if let Some(existing) = self.data.vps_servers.iter_mut().find(|v| v.id == srv_id) {
+                    let old_host = existing.host.clone();
+                    let old_port = existing.port;
+                    let old_user = existing.username.clone();
                     let host_changed = existing.host != form_srv.host || existing.port != form_srv.port;
                     existing.name = form_srv.name;
                     existing.host = form_srv.host;
@@ -1236,6 +1240,9 @@ impl App {
                     if host_changed {
                         existing.host_key_fingerprint = None;
                     }
+                    tokio::spawn(async move {
+                        invalidate_pooled_session(&old_host, old_port, &old_user).await;
+                    });
                     let _ = self.storage.save(&self.data);
                     self.vps_panel.editing_server_id = None;
                     self.vps_panel.show_wizard = false;
@@ -1251,8 +1258,8 @@ impl App {
                 self.handle_vps_message(VpsMessage::RefreshStatus(srv_id))
             }
             VpsMessage::DeployFinished(mut srv, res) => {
-                self.vps_panel.is_busy = false;
-                self.vps_panel.busy_label = None;
+                self.vps_panel.wizard_busy = false;
+                self.vps_panel.wizard_busy_label = None;
                 match res {
                     Ok((inbound, status, fp)) => {
                         let srv_id = srv.id;
@@ -1297,7 +1304,10 @@ impl App {
                 };
                 opts.xray_version = self.data.settings.active_core_version.clone();
                 self.vps_panel.deploy_logs.clear();
-                self.vps_panel.is_busy = true;
+                self.vps_panel.set_server_busy(
+                    srv_id,
+                    Some(format!("{} {}...", s.vps_deploying, srv.host)),
+                );
                 self.status_message = format!("{} {}...", s.vps_deploying, srv.host);
                 let log_tx = self.log_tx.clone();
                 Task::perform(
@@ -1310,8 +1320,7 @@ impl App {
                 )
             }
             VpsMessage::DeployExistingFinished(srv_id, res) => {
-                self.vps_panel.is_busy = false;
-                self.vps_panel.busy_label = None;
+                self.vps_panel.clear_server_busy(srv_id);
                 match res {
                     Ok((inbound, status, fp)) => {
                         if let Some(srv) = self.data.vps_servers.iter_mut().find(|v| v.id == srv_id)
@@ -1367,7 +1376,10 @@ impl App {
                     return Task::none();
                 }
                 let open_fw = self.vps_panel.form_firewall;
-                self.vps_panel.is_busy = true;
+                self.vps_panel.set_server_busy(
+                    srv_id,
+                    Some(format!("{} ({})...", s.vps_deploying, spec.protocol)),
+                );
                 self.status_message = format!("{} ({})...", s.vps_deploying, spec.protocol);
                 Task::perform(
                     async move {
@@ -1379,9 +1391,7 @@ impl App {
                 )
             }
             VpsMessage::InboundCreated(srv_id, res) => {
-                self.vps_panel.is_busy = false;
-                self.vps_panel.busy_label = None;
-                self.vps_panel.busy_label = None;
+                self.vps_panel.clear_server_busy(srv_id);
                 match res {
                     Ok(inbound) => {
                         if let Some(srv) = self.data.vps_servers.iter_mut().find(|s| s.id == srv_id)
@@ -1415,12 +1425,17 @@ impl App {
                     }
                 };
                 let open_fw = self.vps_panel.form_firewall;
-                self.vps_panel.is_busy = true;
-                self.vps_panel.busy_label = Some(if ru {
-                    "Применение изменений Inbound...".to_string()
-                } else {
-                    "Updating Inbound...".to_string()
-                });
+                self.vps_panel.set_server_busy(
+                    srv_id,
+                    Some(
+                        if ru {
+                            "Применение изменений Inbound..."
+                        } else {
+                            "Updating Inbound..."
+                        }
+                        .to_string(),
+                    ),
+                );
                 Task::perform(
                     async move {
                         update_inbound_on_server(&srv, ib_id, &spec, open_fw)
@@ -1431,9 +1446,7 @@ impl App {
                 )
             }
             VpsMessage::InboundUpdated(srv_id, res) => {
-                self.vps_panel.is_busy = false;
-                self.vps_panel.busy_label = None;
-                self.vps_panel.busy_label = None;
+                self.vps_panel.clear_server_busy(srv_id);
                 match res {
                     Ok(updated_inbounds) => {
                         if let Some(srv) = self.data.vps_servers.iter_mut().find(|s| s.id == srv_id)
@@ -1460,12 +1473,17 @@ impl App {
                 else {
                     return Task::none();
                 };
-                self.vps_panel.is_busy = true;
-                self.vps_panel.busy_label = Some(if ru {
-                    "Генерация новых ключей REALITY...".to_string()
-                } else {
-                    "Rotating REALITY keys...".to_string()
-                });
+                self.vps_panel.set_server_busy(
+                    srv_id,
+                    Some(
+                        if ru {
+                            "Генерация новых ключей REALITY..."
+                        } else {
+                            "Rotating REALITY keys..."
+                        }
+                        .to_string(),
+                    ),
+                );
                 Task::perform(
                     async move {
                         regenerate_reality_keys(&srv, ib_id)
@@ -1481,8 +1499,7 @@ impl App {
                     return Task::none();
                 };
                 let target_ver = self.data.settings.active_core_version.clone();
-                self.vps_panel.is_busy = true;
-                self.vps_panel.busy_label = Some(s.vps_upgrading.to_string());
+                self.vps_panel.set_server_busy(srv_id, Some(s.vps_upgrading.to_string()));
                 self.status_message = s.vps_upgrading.to_string();
                 Task::perform(
                     async move {
@@ -1494,9 +1511,7 @@ impl App {
                 )
             }
             VpsMessage::XrayUpgraded(srv_id, res) => {
-                self.vps_panel.is_busy = false;
-                self.vps_panel.busy_label = None;
-                self.vps_panel.busy_label = None;
+                self.vps_panel.clear_server_busy(srv_id);
                 match res {
                     Ok(status) => {
                         if let Some(srv) = self.data.vps_servers.iter_mut().find(|v| v.id == srv_id)
@@ -1508,6 +1523,34 @@ impl App {
                         }
                         let _ = self.storage.save(&self.data);
                         self.status_message = s.vps_upgraded.to_string();
+                    }
+                    Err(err) => {
+                        self.status_message = format!("{}: {err}", s.status_error_prefix);
+                    }
+                }
+                Task::none()
+            }
+            VpsMessage::XrayUninstalled(srv_id, res) => {
+                self.vps_panel.clear_server_busy(srv_id);
+                let ru = self.data.settings.language == Language::Russian;
+                match res {
+                    Ok(status) => {
+                        if let Some(srv) = self.data.vps_servers.iter_mut().find(|v| v.id == srv_id)
+                        {
+                            srv.xray_installed = status.xray_installed;
+                            srv.xray_version = status.xray_version.clone();
+                            srv.inbounds.clear();
+                            srv.last_status = Some(status);
+                        }
+                        self.vps_panel.remote_logs = None;
+                        self.vps_panel.connection_preview = None;
+                        let _ = self.storage.save(&self.data);
+                        self.status_message = if ru {
+                            "Xray-core удалён с сервера"
+                        } else {
+                            "Xray-core uninstalled from server"
+                        }
+                        .to_string();
                     }
                     Err(err) => {
                         self.status_message = format!("{}: {err}", s.status_error_prefix);
@@ -1527,7 +1570,16 @@ impl App {
                 self.vps_panel.confirm_delete = None;
                 match target {
                     DeleteTarget::Server(srv_id) => {
+                        if let Some(srv) = self.data.vps_servers.iter().find(|v| v.id == srv_id) {
+                            let host = srv.host.clone();
+                            let port = srv.port;
+                            let user = srv.username.clone();
+                            tokio::spawn(async move {
+                                invalidate_pooled_session(&host, port, &user).await;
+                            });
+                        }
                         self.data.vps_servers.retain(|v| v.id != srv_id);
+                        self.vps_panel.clear_server_busy(srv_id);
                         if self.vps_panel.selected_server_id == Some(srv_id) {
                             self.vps_panel.selected_server_id =
                                 self.data.vps_servers.first().map(|v| v.id);
@@ -1536,6 +1588,29 @@ impl App {
                         self.status_message = s.vps_deleted.to_string();
                         Task::none()
                     }
+                    DeleteTarget::RemoteXray(srv_id) => {
+                        let Some(srv) =
+                            self.data.vps_servers.iter().find(|v| v.id == srv_id).cloned()
+                        else {
+                            return Task::none();
+                        };
+                        let ru = self.data.settings.language == Language::Russian;
+                        let busy_msg = if ru {
+                            "Удаление Xray с сервера..."
+                        } else {
+                            "Uninstalling Xray from server..."
+                        };
+                        self.vps_panel.set_server_busy(srv_id, Some(busy_msg.to_string()));
+                        self.status_message = busy_msg.to_string();
+                        Task::perform(
+                            async move {
+                                uninstall_xray_on_server(&srv)
+                                    .await
+                                    .map_err(|e| format!("{e:#}"))
+                            },
+                            move |res| Message::Vps(VpsMessage::XrayUninstalled(srv_id, res)),
+                        )
+                    }
                     DeleteTarget::Inbound(srv_id, ib_id) => {
                         let Some(mut srv_clone) =
                             self.data.vps_servers.iter().find(|v| v.id == srv_id).cloned()
@@ -1543,7 +1618,7 @@ impl App {
                             return Task::none();
                         };
                         srv_clone.inbounds.retain(|i| i.id != ib_id);
-                        self.vps_panel.is_busy = true;
+                        self.vps_panel.set_server_busy(srv_id, None);
                         Task::perform(
                             async move {
                                 sync_server_config(&srv_clone)
@@ -1562,7 +1637,7 @@ impl App {
                         if let Some(ib) = srv_clone.inbounds.iter_mut().find(|i| i.id == ib_id) {
                             ib.clients.retain(|c| c.id != cl_id);
                         }
-                        self.vps_panel.is_busy = true;
+                        self.vps_panel.set_server_busy(srv_id, None);
                         Task::perform(
                             async move {
                                 sync_server_config(&srv_clone)
@@ -1579,7 +1654,7 @@ impl App {
                 else {
                     return Task::none();
                 };
-                self.vps_panel.is_busy = true;
+                self.vps_panel.set_server_busy(srv_id, None);
                 Task::perform(
                     async move {
                         fetch_vps_status_and_stats(&srv)
@@ -1590,8 +1665,7 @@ impl App {
                 )
             }
             VpsMessage::StatusFetched(srv_id, res) => {
-                self.vps_panel.is_busy = false;
-                self.vps_panel.busy_label = None;
+                self.vps_panel.clear_server_busy(srv_id);
                 match res {
                     Ok((status, stats, maybe_inbounds, fp)) => {
                         self.vps_panel.host_key_mismatch = None;
@@ -1613,8 +1687,8 @@ impl App {
                                     if let Some((up, down)) =
                                         stats.get(&unique_key).or_else(|| stats.get(&cl.name))
                                     {
-                                        cl.up_bytes = *up;
-                                        cl.down_bytes = *down;
+                                        cl.up_bytes = cl.up_bytes.saturating_add(*up);
+                                        cl.down_bytes = cl.down_bytes.saturating_add(*down);
                                     }
                                 }
                             }
@@ -1634,6 +1708,12 @@ impl App {
             VpsMessage::TrustNewHostKey(srv_id) => {
                 if let Some(srv) = self.data.vps_servers.iter_mut().find(|v| v.id == srv_id) {
                     srv.host_key_fingerprint = None;
+                    let host = srv.host.clone();
+                    let port = srv.port;
+                    let user = srv.username.clone();
+                    tokio::spawn(async move {
+                        invalidate_pooled_session(&host, port, &user).await;
+                    });
                 }
                 self.vps_panel.host_key_mismatch = None;
                 let _ = self.storage.save(&self.data);
@@ -1644,7 +1724,7 @@ impl App {
                 else {
                     return Task::none();
                 };
-                self.vps_panel.is_busy = true;
+                self.vps_panel.set_server_busy(srv_id, None);
                 Task::perform(
                     async move {
                         control_xray_service(&srv, action)
@@ -1655,8 +1735,7 @@ impl App {
                 )
             }
             VpsMessage::ServiceControlled(srv_id, res) => {
-                self.vps_panel.is_busy = false;
-                self.vps_panel.busy_label = None;
+                self.vps_panel.clear_server_busy(srv_id);
                 match res {
                     Ok(()) => self.handle_vps_message(VpsMessage::RefreshStatus(srv_id)),
                     Err(err) => {
@@ -1670,15 +1749,14 @@ impl App {
                 else {
                     return Task::none();
                 };
-                self.vps_panel.is_busy = true;
+                self.vps_panel.set_server_busy(srv_id, None);
                 Task::perform(
                     async move { fetch_xray_logs(&srv, 120).await.map_err(|e| e.to_string()) },
-                    |res| Message::Vps(VpsMessage::LogsFetched(res)),
+                    move |res| Message::Vps(VpsMessage::LogsFetched(srv_id, res)),
                 )
             }
-            VpsMessage::LogsFetched(res) => {
-                self.vps_panel.is_busy = false;
-                self.vps_panel.busy_label = None;
+            VpsMessage::LogsFetched(srv_id, res) => {
+                self.vps_panel.clear_server_busy(srv_id);
                 match res {
                     Ok(logs) => {
                         self.vps_panel.remote_logs = Some(logs);
@@ -1765,12 +1843,17 @@ impl App {
                 self.vps_panel.new_client_names.remove(&ib_id);
                 self.vps_panel.new_client_limits.remove(&ib_id);
                 self.vps_panel.new_client_days.remove(&ib_id);
-                self.vps_panel.is_busy = true;
-                self.vps_panel.busy_label = Some(if ru {
-                    "Синхронизация конфигурации с VPS...".to_string()
-                } else {
-                    "Syncing config with VPS...".to_string()
-                });
+                self.vps_panel.set_server_busy(
+                    srv_id,
+                    Some(
+                        if ru {
+                            "Синхронизация конфигурации с VPS..."
+                        } else {
+                            "Syncing config with VPS..."
+                        }
+                        .to_string(),
+                    ),
+                );
                 Task::perform(
                     async move {
                         sync_server_config(&srv_clone)
@@ -1791,7 +1874,7 @@ impl App {
                         cl.enabled = !cl.enabled;
                     }
                 }
-                self.vps_panel.is_busy = true;
+                self.vps_panel.set_server_busy(srv_id, None);
                 Task::perform(
                     async move {
                         sync_server_config(&srv_clone)
@@ -1802,9 +1885,7 @@ impl App {
                 )
             }
             VpsMessage::ConfigSynced(srv_id, res) => {
-                self.vps_panel.is_busy = false;
-                self.vps_panel.busy_label = None;
-                self.vps_panel.busy_label = None;
+                self.vps_panel.clear_server_busy(srv_id);
                 match res {
                     Ok(updated_inbounds) => {
                         if let Some(srv) = self.data.vps_servers.iter_mut().find(|v| v.id == srv_id)

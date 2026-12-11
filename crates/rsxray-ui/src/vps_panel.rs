@@ -20,6 +20,7 @@ use crate::icons;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DeleteTarget {
     Server(Uuid),
+    RemoteXray(Uuid),
     Inbound(Uuid, Uuid),
     Client(Uuid, Uuid, Uuid),
 }
@@ -65,6 +66,7 @@ pub enum VpsMessage {
     RegenerateRealityKeys(Uuid, Uuid),
     UpgradeXray(Uuid),
     XrayUpgraded(Uuid, Result<VpsStatus, String>),
+    XrayUninstalled(Uuid, Result<VpsStatus, String>),
     RequestDelete(DeleteTarget),
     CancelDelete,
     ConfirmDelete(DeleteTarget),
@@ -85,7 +87,7 @@ pub enum VpsMessage {
     ControlService(Uuid, ServiceAction),
     ServiceControlled(Uuid, Result<(), String>),
     FetchLogs(Uuid),
-    LogsFetched(Result<String, String>),
+    LogsFetched(Uuid, Result<String, String>),
     CloseLogs,
     NewClientNameChanged(Uuid, String),
     NewClientLimitChanged(Uuid, String),
@@ -139,8 +141,9 @@ pub struct VpsPanelState {
     pub new_client_names: HashMap<Uuid, String>,
     pub new_client_limits: HashMap<Uuid, String>,
     pub new_client_days: HashMap<Uuid, String>,
-    pub is_busy: bool,
-    pub busy_label: Option<String>,
+    pub busy_servers: HashMap<Uuid, Option<String>>,
+    pub wizard_busy: bool,
+    pub wizard_busy_label: Option<String>,
     pub deploy_logs: Vec<String>,
     pub remote_logs: Option<String>,
     pub remote_logs_scroll_id: iced::widget::Id,
@@ -180,8 +183,9 @@ impl Default for VpsPanelState {
             new_client_names: HashMap::new(),
             new_client_limits: HashMap::new(),
             new_client_days: HashMap::new(),
-            is_busy: false,
-            busy_label: None,
+            busy_servers: HashMap::new(),
+            wizard_busy: false,
+            wizard_busy_label: None,
             deploy_logs: Vec::new(),
             remote_logs: None,
             remote_logs_scroll_id: iced::widget::Id::unique(),
@@ -189,6 +193,24 @@ impl Default for VpsPanelState {
             confirm_delete: None,
             host_key_mismatch: None,
         }
+    }
+}
+
+impl VpsPanelState {
+    pub fn is_server_busy(&self, id: Uuid) -> bool {
+        self.busy_servers.contains_key(&id)
+    }
+
+    pub fn server_busy_label(&self, id: Uuid) -> Option<&str> {
+        self.busy_servers.get(&id).and_then(|o| o.as_deref())
+    }
+
+    pub fn set_server_busy(&mut self, id: Uuid, label: Option<String>) {
+        self.busy_servers.insert(id, label);
+    }
+
+    pub fn clear_server_busy(&mut self, id: Uuid) {
+        self.busy_servers.remove(&id);
     }
 }
 
@@ -406,8 +428,8 @@ impl VpsPanelState {
     ) -> Element<'a, VpsMessage> {
         let ru = lang == Language::Russian;
 
-        let busy_banner: Element<'a, VpsMessage> = if self.is_busy {
-            let label = self.busy_label.as_deref().unwrap_or(if ru {
+        let make_busy_banner = |label_opt: Option<&'a str>| -> Element<'a, VpsMessage> {
+            let label = label_opt.unwrap_or(if ru {
                 "Выполняется SSH-операция..."
             } else {
                 "Running SSH operation..."
@@ -432,8 +454,6 @@ impl VpsPanelState {
                 ..Default::default()
             })
             .into()
-        } else {
-            Space::new().height(0).into()
         };
 
         if self.show_wizard || servers.is_empty() {
@@ -453,6 +473,12 @@ impl VpsPanelState {
                     .on_press_maybe((!servers.is_empty()).then_some(VpsMessage::ToggleWizard(false))),
             ]
             .align_y(Alignment::Center);
+
+            let busy_banner: Element<'a, VpsMessage> = if self.wizard_busy {
+                make_busy_banner(self.wizard_busy_label.as_deref())
+            } else {
+                Space::new().height(0).into()
+            };
 
             return column![
                 wizard_header,
@@ -528,10 +554,14 @@ impl VpsPanelState {
             text("").into()
         };
 
+        let active_busy = active_id.is_some_and(|id| self.is_server_busy(id));
         let mut root = column![top_bar].height(Length::Fill);
-        if self.is_busy {
-            root = root.push(Space::new().height(10)).push(busy_banner);
+        if let Some(id) = active_id.filter(|id| self.is_server_busy(*id)) {
+            root = root
+                .push(Space::new().height(10))
+                .push(make_busy_banner(self.server_busy_label(id)));
         }
+        let _ = active_busy;
         root.push(Space::new().height(10))
             .push(
                 scrollable(
@@ -874,7 +904,7 @@ impl VpsPanelState {
                     Space::new().height(14),
                     row![
                         button(
-                            text(if self.is_busy {
+                            text(if self.wizard_busy {
                                 if ru { "Выполняется..." } else { "Working..." }
                             } else if ru {
                                 "Установить и запустить Xray"
@@ -885,7 +915,7 @@ impl VpsPanelState {
                         )
                         .padding([10, 18])
                         .style(button::primary)
-                        .on_press_maybe((!self.is_busy).then_some(VpsMessage::SaveAndDeploy)),
+                        .on_press_maybe((!self.wizard_busy).then_some(VpsMessage::SaveAndDeploy)),
                         button(
                             text(if ru {
                                 "Только подключить (уже установлен)"
@@ -896,7 +926,7 @@ impl VpsPanelState {
                         )
                         .padding([10, 14])
                         .style(crate::dark_surface_button)
-                        .on_press_maybe((!self.is_busy).then_some(VpsMessage::SaveWithoutDeploy)),
+                        .on_press_maybe((!self.wizard_busy).then_some(VpsMessage::SaveWithoutDeploy)),
                     ]
                     .spacing(10)
                     .wrap(),
@@ -952,6 +982,7 @@ impl VpsPanelState {
     }
 
     fn view_server_details<'a>(&'a self, srv: &'a VpsServer, ru: bool) -> Element<'a, VpsMessage> {
+        let srv_busy = self.is_server_busy(srv.id);
         let st = srv.last_status.as_ref();
         let xray_running = st.is_some_and(|s| s.xray_running);
         let xray_installed = st.map(|s| s.xray_installed).unwrap_or(srv.xray_installed);
@@ -1022,7 +1053,7 @@ impl VpsPanelState {
                 ))
                 .padding([7, 9])
                 .style(crate::dark_surface_button)
-                .on_press_maybe((!self.is_busy).then_some(VpsMessage::RefreshStatus(srv.id))),
+                .on_press_maybe((!srv_busy).then_some(VpsMessage::RefreshStatus(srv.id))),
                 if ru { "Обновить статус" } else { "Refresh Status" },
             ),
             button(text(if ru { "Изменить" } else { "Edit" }).size(12))
@@ -1034,6 +1065,38 @@ impl VpsPanelState {
         .align_y(Alignment::Center);
 
         if xray_installed {
+            let uninstall_xray_ctrl: Element<'a, VpsMessage> =
+                if self.confirm_delete == Some(DeleteTarget::RemoteXray(srv.id)) {
+                    row![
+                        button(text(if ru { "Удалить Xray?" } else { "Uninstall Xray?" }).size(12))
+                            .padding([6, 10])
+                            .style(button::danger)
+                            .on_press_maybe((!srv_busy).then_some(
+                                VpsMessage::ConfirmDelete(DeleteTarget::RemoteXray(srv.id))
+                            )),
+                        button(text(if ru { "Отмена" } else { "Cancel" }).size(12))
+                            .padding([6, 8])
+                            .style(crate::dark_surface_button)
+                            .on_press(VpsMessage::CancelDelete),
+                    ]
+                    .spacing(4)
+                    .into()
+                } else {
+                    crate::icon_tooltip(
+                        button(text(if ru { "Удалить Xray" } else { "Uninstall Xray" }).size(12))
+                            .padding([7, 10])
+                            .style(crate::subtle_danger_button)
+                            .on_press_maybe((!srv_busy).then_some(
+                                VpsMessage::RequestDelete(DeleteTarget::RemoteXray(srv.id))
+                            )),
+                        if ru {
+                            "Остановить и удалить Xray-core с VPS"
+                        } else {
+                            "Stop and remove Xray-core from VPS"
+                        },
+                    )
+                };
+
             action_btns = action_btns
                 .push(crate::icon_tooltip(
                     button(icons::render(
@@ -1043,7 +1106,7 @@ impl VpsPanelState {
                     ))
                     .padding([7, 9])
                     .style(crate::dark_surface_button)
-                    .on_press_maybe((!self.is_busy).then_some(VpsMessage::FetchLogs(srv.id))),
+                    .on_press_maybe((!srv_busy).then_some(VpsMessage::FetchLogs(srv.id))),
                     if ru { "Логи Xray" } else { "Xray Logs" },
                 ))
                 .push(crate::icon_tooltip(
@@ -1054,18 +1117,19 @@ impl VpsPanelState {
                     ))
                     .padding([7, 9])
                     .style(crate::dark_surface_button)
-                    .on_press_maybe((!self.is_busy).then_some(VpsMessage::UpgradeXray(srv.id))),
+                    .on_press_maybe((!srv_busy).then_some(VpsMessage::UpgradeXray(srv.id))),
                     if ru { "Обновить Xray-core" } else { "Upgrade Xray-core" },
                 ))
                 .push(
                     button(text(if ru { "Рестарт" } else { "Restart" }).size(12))
                         .padding([7, 11])
                         .style(crate::dark_surface_button)
-                        .on_press_maybe((!self.is_busy).then_some(VpsMessage::ControlService(
+                        .on_press_maybe((!srv_busy).then_some(VpsMessage::ControlService(
                             srv.id,
                             ServiceAction::Restart,
                         ))),
                 )
+                .push(uninstall_xray_ctrl)
                 .push(srv_delete_ctrl)
                 .push(
                     button(
@@ -1091,7 +1155,7 @@ impl VpsPanelState {
                             button::primary(theme, status)
                         }
                     })
-                    .on_press_maybe((!self.is_busy).then_some(VpsMessage::ControlService(
+                    .on_press_maybe((!srv_busy).then_some(VpsMessage::ControlService(
                         srv.id,
                         if xray_running {
                             ServiceAction::Stop
@@ -1242,7 +1306,7 @@ impl VpsPanelState {
                     button(text(if ru { "Обновить логи" } else { "Refresh Logs" }).size(12))
                         .padding([6, 10])
                         .style(crate::dark_surface_button)
-                        .on_press_maybe((!self.is_busy).then_some(VpsMessage::FetchLogs(srv.id))),
+                        .on_press_maybe((!srv_busy).then_some(VpsMessage::FetchLogs(srv.id))),
                     button(text(if ru { "Закрыть" } else { "Close" }).size(12))
                         .padding([6, 10])
                         .style(crate::dark_surface_button)
@@ -1311,7 +1375,7 @@ impl VpsPanelState {
                 .wrap(),
                 Space::new().height(12),
                 button(
-                    text(if self.is_busy {
+                    text(if srv_busy {
                         if ru { "Установка..." } else { "Installing..." }
                     } else if ru {
                         "Установить и запустить Xray"
@@ -1322,7 +1386,7 @@ impl VpsPanelState {
                 )
                 .padding([10, 18])
                 .style(button::primary)
-                .on_press_maybe((!self.is_busy).then_some(VpsMessage::DeployOnExisting(srv.id))),
+                .on_press_maybe((!srv_busy).then_some(VpsMessage::DeployOnExisting(srv.id))),
             ]
             .spacing(4);
 
@@ -1398,7 +1462,7 @@ impl VpsPanelState {
                 Space::new().height(10),
                 row![
                     button(
-                        text(if self.is_busy {
+                        text(if srv_busy {
                             if ru { "Применение..." } else { "Applying..." }
                         } else if editing_ib.is_some() {
                             if ru { "Сохранить и перезапустить" } else { "Save & Restart" }
@@ -1411,7 +1475,7 @@ impl VpsPanelState {
                     )
                     .padding([8, 16])
                     .style(button::primary)
-                    .on_press_maybe((!self.is_busy).then_some(match editing_ib {
+                    .on_press_maybe((!srv_busy).then_some(match editing_ib {
                         Some(ib_id) => VpsMessage::UpdateInbound(srv.id, ib_id),
                         None => VpsMessage::CreateInbound(srv.id),
                     })),
@@ -1489,7 +1553,7 @@ impl VpsPanelState {
                             button(text(if ru { "Да" } else { "Yes" }).size(11))
                                 .padding([4, 8])
                                 .style(button::danger)
-                                .on_press_maybe((!self.is_busy).then_some(
+                                .on_press_maybe((!srv_busy).then_some(
                                     VpsMessage::ConfirmDelete(DeleteTarget::Client(srv.id, ib.id, cl.id))
                                 )),
                             button(text(if ru { "Нет" } else { "No" }).size(11))
@@ -1508,7 +1572,7 @@ impl VpsPanelState {
                             ))
                             .padding([7, 8])
                             .style(crate::subtle_danger_button)
-                            .on_press_maybe((!self.is_busy).then_some(VpsMessage::RequestDelete(
+                            .on_press_maybe((!srv_busy).then_some(VpsMessage::RequestDelete(
                                 DeleteTarget::Client(srv.id, ib.id, cl.id),
                             ))),
                             if ru { "Удалить" } else { "Delete" },
@@ -1589,7 +1653,7 @@ impl VpsPanelState {
                         )
                         .padding([6, 10])
                         .style(crate::dark_surface_button)
-                        .on_press_maybe((!self.is_busy).then_some(
+                        .on_press_maybe((!srv_busy).then_some(
                             VpsMessage::ToggleClientEnabled(srv.id, ib.id, cl.id)
                         )),
                         cl_delete_ctrl,
@@ -1783,7 +1847,7 @@ impl VpsPanelState {
                 )
                 .padding([9, 14])
                 .style(button::primary)
-                .on_press_maybe((!self.is_busy).then_some(VpsMessage::AddClient(srv.id, ib_id))),
+                .on_press_maybe((!srv_busy).then_some(VpsMessage::AddClient(srv.id, ib_id))),
             ]
             .spacing(8)
             .align_y(Alignment::Center);
@@ -1794,7 +1858,7 @@ impl VpsPanelState {
                         button(text(if ru { "Удалить?" } else { "Confirm" }).size(11))
                             .padding([5, 8])
                             .style(button::danger)
-                            .on_press_maybe((!self.is_busy).then_some(
+                            .on_press_maybe((!srv_busy).then_some(
                                 VpsMessage::ConfirmDelete(DeleteTarget::Inbound(srv.id, ib.id))
                             )),
                         button(text(if ru { "Отмена" } else { "Cancel" }).size(11))
@@ -1813,7 +1877,7 @@ impl VpsPanelState {
                         ))
                         .padding([6, 8])
                         .style(crate::subtle_danger_button)
-                        .on_press_maybe((!self.is_busy).then_some(VpsMessage::RequestDelete(
+                        .on_press_maybe((!srv_busy).then_some(VpsMessage::RequestDelete(
                             DeleteTarget::Inbound(srv.id, ib.id),
                         ))),
                         if ru { "Удалить Inbound" } else { "Delete Inbound" },
@@ -1829,7 +1893,7 @@ impl VpsPanelState {
                 button(text(if ru { "Изменить" } else { "Edit" }).size(12))
                     .padding([6, 10])
                     .style(crate::dark_surface_button)
-                    .on_press_maybe((!self.is_busy).then_some(VpsMessage::EditInbound(srv.id, ib.id))),
+                    .on_press_maybe((!srv_busy).then_some(VpsMessage::EditInbound(srv.id, ib.id))),
             ]
             .spacing(6)
             .align_y(Alignment::Center);
@@ -1851,7 +1915,7 @@ impl VpsPanelState {
                             .padding([6, 9])
                             .style(crate::dark_surface_button)
                             .on_press_maybe(
-                                (!self.is_busy)
+                                (!srv_busy)
                                     .then_some(VpsMessage::RegenerateRealityKeys(srv.id, ib.id)),
                             ),
                     );

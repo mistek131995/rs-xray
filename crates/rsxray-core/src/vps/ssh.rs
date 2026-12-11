@@ -1,4 +1,6 @@
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
@@ -9,8 +11,11 @@ use russh::keys::{
     HashAlg, PrivateKeyWithHashAlg, PublicKeyOrCertificate, decode_secret_key,
 };
 use russh::{ChannelMsg, Disconnect};
+use tokio::sync::Mutex;
 
 use super::models::SshAuth;
+
+const DEFAULT_CMD_TIMEOUT: Duration = Duration::from_secs(25);
 
 struct ClientHandler {
     expected_fingerprint: Option<String>,
@@ -56,6 +61,89 @@ pub struct CommandOutput {
 pub struct SshSession {
     handle: Handle<ClientHandler>,
     pub host_key_fingerprint: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct PoolKey {
+    host: String,
+    port: u16,
+    username: String,
+    auth_sig: u64,
+    expected_fp: Option<String>,
+}
+
+impl PoolKey {
+    fn new(
+        host: &str,
+        port: u16,
+        username: &str,
+        auth: &SshAuth,
+        expected_fingerprint: Option<&str>,
+    ) -> Self {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        match auth {
+            SshAuth::Password { password } => {
+                0u8.hash(&mut hasher);
+                password.hash(&mut hasher);
+            }
+            SshAuth::PrivateKey { key_pem, passphrase } => {
+                1u8.hash(&mut hasher);
+                key_pem.hash(&mut hasher);
+                passphrase.hash(&mut hasher);
+            }
+            SshAuth::PrivateKeyPath { path, passphrase } => {
+                2u8.hash(&mut hasher);
+                path.hash(&mut hasher);
+                passphrase.hash(&mut hasher);
+            }
+        }
+        Self {
+            host: host.to_string(),
+            port,
+            username: username.to_string(),
+            auth_sig: hasher.finish(),
+            expected_fp: expected_fingerprint.map(|s| s.to_string()),
+        }
+    }
+}
+
+static SSH_POOL: OnceLock<Mutex<HashMap<PoolKey, Arc<SshSession>>>> = OnceLock::new();
+
+fn ssh_pool() -> &'static Mutex<HashMap<PoolKey, Arc<SshSession>>> {
+    SSH_POOL.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Returns a cached active `SshSession` from the pool, or establishes a new one.
+pub async fn get_pooled_session(
+    host: &str,
+    port: u16,
+    username: &str,
+    auth: &SshAuth,
+    expected_fingerprint: Option<&str>,
+) -> Result<Arc<SshSession>> {
+    let key = PoolKey::new(host, port, username, auth, expected_fingerprint);
+    {
+        let mut pool = ssh_pool().lock().await;
+        if let Some(existing) = pool.get(&key) {
+            if !existing.is_closed() {
+                return Ok(existing.clone());
+            }
+            pool.remove(&key);
+        }
+    }
+
+    let session = Arc::new(
+        SshSession::connect(host, port, username, auth, expected_fingerprint).await?,
+    );
+    let mut pool = ssh_pool().lock().await;
+    pool.insert(key, session.clone());
+    Ok(session)
+}
+
+/// Evicts any cached SSH session for the given target (e.g., on channel error or config change).
+pub async fn invalidate_pooled_session(host: &str, port: u16, username: &str) {
+    let mut pool = ssh_pool().lock().await;
+    pool.retain(|k, _| !(k.host == host && k.port == port && k.username == username));
 }
 
 impl SshSession {
@@ -155,48 +243,77 @@ impl SshSession {
         })
     }
 
-    /// Executes a shell command on the remote server and captures stdout, stderr, and exit code.
-    pub async fn exec(&self, command: &str) -> Result<CommandOutput> {
-        let mut channel = self
-            .handle
-            .channel_open_session()
-            .await
-            .context("Failed to open SSH session channel")?;
-
-        channel
-            .exec(true, command)
-            .await
-            .context("Failed to execute remote SSH command")?;
-
-        let mut stdout = Vec::new();
-        let mut stderr = Vec::new();
-        let mut exit_code = 0u32;
-
-        while let Some(msg) = channel.wait().await {
-            match msg {
-                ChannelMsg::Data { data } => stdout.extend_from_slice(&data),
-                ChannelMsg::ExtendedData { data, ext } => {
-                    if ext == 1 {
-                        stderr.extend_from_slice(&data);
-                    }
-                }
-                ChannelMsg::ExitStatus { exit_status } => {
-                    exit_code = exit_status;
-                }
-                _ => {}
-            }
-        }
-
-        Ok(CommandOutput {
-            exit_code,
-            stdout: String::from_utf8_lossy(&stdout).to_string(),
-            stderr: String::from_utf8_lossy(&stderr).to_string(),
-        })
+    pub fn is_closed(&self) -> bool {
+        self.handle.is_closed()
     }
 
-    /// Executes a command and returns an error if exit code is non-zero.
+    /// Executes a shell command on the remote server with the default 25s timeout.
+    pub async fn exec(&self, command: &str) -> Result<CommandOutput> {
+        self.exec_with_timeout(command, DEFAULT_CMD_TIMEOUT).await
+    }
+
+    /// Executes a shell command on the remote server with a custom timeout.
+    pub async fn exec_with_timeout(
+        &self,
+        command: &str,
+        timeout: Duration,
+    ) -> Result<CommandOutput> {
+        let fut = async {
+            let mut channel = self
+                .handle
+                .channel_open_session()
+                .await
+                .context("Failed to open SSH session channel")?;
+
+            channel
+                .exec(true, command)
+                .await
+                .context("Failed to execute remote SSH command")?;
+
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
+            let mut exit_code = 0u32;
+
+            while let Some(msg) = channel.wait().await {
+                match msg {
+                    ChannelMsg::Data { data } => stdout.extend_from_slice(&data),
+                    ChannelMsg::ExtendedData { data, ext } => {
+                        if ext == 1 {
+                            stderr.extend_from_slice(&data);
+                        }
+                    }
+                    ChannelMsg::ExitStatus { exit_status } => {
+                        exit_code = exit_status;
+                    }
+                    _ => {}
+                }
+            }
+
+            Ok::<CommandOutput, anyhow::Error>(CommandOutput {
+                exit_code,
+                stdout: String::from_utf8_lossy(&stdout).to_string(),
+                stderr: String::from_utf8_lossy(&stderr).to_string(),
+            })
+        };
+
+        tokio::time::timeout(timeout, fut)
+            .await
+            .map_err(|_| anyhow!("SSH command timed out after {}s", timeout.as_secs()))?
+    }
+
+    /// Executes a command with default timeout and returns an error if exit code is non-zero.
     pub async fn exec_checked(&self, command: &str) -> Result<String> {
-        let out = self.exec(command).await?;
+        self.exec_checked_with_timeout(command, DEFAULT_CMD_TIMEOUT)
+            .await
+    }
+
+    /// Executes a command with custom timeout and returns an error if exit code is non-zero.
+    pub async fn exec_checked_with_timeout(
+        &self,
+        command: &str,
+        timeout: Duration,
+    ) -> Result<String> {
+        let out = self.exec_with_timeout(command, timeout).await?;
         if out.exit_code != 0 {
             let err_msg = if out.stderr.trim().is_empty() {
                 out.stdout.trim().to_string()
@@ -212,11 +329,11 @@ impl SshSession {
         Ok(out.stdout)
     }
 
-    /// Writes bytes to a remote file path safely via base64 encoding, optionally using `sudo`.
+    /// Writes bytes to a remote file path safely via base64 encoding, optionally using `sudo -n`.
     pub async fn write_file(&self, remote_path: &str, content: &[u8], use_sudo: bool) -> Result<()> {
         let encoded = STANDARD.encode(content);
         let escaped = remote_path.replace('\'', "'\\''");
-        let sudo = if use_sudo { "sudo " } else { "" };
+        let sudo = if use_sudo { "sudo -n " } else { "" };
         let cmd = format!(
             "{sudo}mkdir -p \"$(dirname '{escaped}')\" && printf '%s' '{encoded}' | base64 -d | {sudo}tee '{escaped}' >/dev/null"
         );

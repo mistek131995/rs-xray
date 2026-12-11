@@ -617,4 +617,182 @@ mod tests {
         let ss_uri = build_client_uri("1.2.3.4", "DE", &ss_ib, &trojan_client);
         assert!(ss_uri.starts_with("ss://"));
     }
+
+    #[test]
+    fn roundtrip_uri_to_client_parser_across_protocols_and_transports() {
+        use crate::vps::models::TlsServerSettings;
+
+        let reality = Some(RealityServerSettings {
+            dest: "www.microsoft.com:443".to_string(),
+            server_names: vec!["www.microsoft.com".to_string()],
+            private_key: "priv".to_string(),
+            public_key: "pub".to_string(),
+            short_ids: vec!["abcd1234".to_string()],
+            fingerprint: "chrome".to_string(),
+        });
+        let tls = Some(TlsServerSettings {
+            server_name: "vpn.example.com".to_string(),
+            cert_file: "/etc/ssl/cert.pem".to_string(),
+            key_file: "/etc/ssl/key.pem".to_string(),
+            alpn: vec!["h2".to_string()],
+        });
+
+        let cases: Vec<(Protocol, Transport, Option<RealityServerSettings>, Option<TlsServerSettings>, &str)> = vec![
+            (
+                Protocol::Vless,
+                Transport::Tcp { header_type: None },
+                reality.clone(),
+                None,
+                "11111111-1111-1111-1111-111111111111",
+            ),
+            (
+                Protocol::Vless,
+                Transport::Ws {
+                    path: Some("/vless-ws".to_string()),
+                    host: Some("vpn.example.com".to_string()),
+                },
+                None,
+                tls.clone(),
+                "11111111-1111-1111-1111-111111111111",
+            ),
+            (
+                Protocol::Vless,
+                Transport::Grpc {
+                    service_name: Some("tun-grpc".to_string()),
+                    mode: None,
+                },
+                None,
+                tls.clone(),
+                "11111111-1111-1111-1111-111111111111",
+            ),
+            (
+                Protocol::Vless,
+                Transport::Xhttp {
+                    path: Some("/xh".to_string()),
+                    host: Some("www.microsoft.com".to_string()),
+                    mode: Some("auto".to_string()),
+                },
+                reality,
+                None,
+                "11111111-1111-1111-1111-111111111111",
+            ),
+            (
+                Protocol::Vless,
+                Transport::HttpUpgrade {
+                    path: Some("/up".to_string()),
+                    host: Some("vpn.example.com".to_string()),
+                },
+                None,
+                None,
+                "11111111-1111-1111-1111-111111111111",
+            ),
+            (
+                Protocol::Vmess,
+                Transport::Ws {
+                    path: Some("/vm".to_string()),
+                    host: Some("vpn.example.com".to_string()),
+                },
+                None,
+                tls.clone(),
+                "22222222-2222-2222-2222-222222222222",
+            ),
+            (
+                Protocol::Trojan,
+                Transport::Ws {
+                    path: Some("/tr".to_string()),
+                    host: Some("vpn.example.com".to_string()),
+                },
+                None,
+                tls,
+                "secret-pass",
+            ),
+            (
+                Protocol::Shadowsocks,
+                Transport::Tcp { header_type: None },
+                None,
+                None,
+                "ss-secret-pass",
+            ),
+        ];
+
+        for (idx, (proto, transport, rel, tls_cfg, cred)) in cases.into_iter().enumerate() {
+            let client = ServerClient {
+                id: Uuid::new_v4(),
+                name: format!("User{idx}"),
+                credential: cred.to_string(),
+                flow: None,
+                enabled: true,
+                limit_gb: None,
+                expire_at: None,
+                up_bytes: 0,
+                down_bytes: 0,
+            };
+            let inbound = ServerInbound {
+                id: Uuid::new_v4(),
+                tag: format!("ib-{idx}"),
+                protocol: proto.clone(),
+                port: 443 + idx as u16,
+                listen: "0.0.0.0".to_string(),
+                transport: transport.clone(),
+                reality: rel,
+                tls: tls_cfg,
+                clients: vec![client.clone()],
+                enabled: true,
+            };
+
+            let uri = build_client_uri("1.2.3.4", "VPS", &inbound, &client);
+            let parsed = crate::parser::parse_nodes_from_text(&uri, None)
+                .unwrap_or_else(|e| panic!("failed to parse URI {uri}: {e}"));
+            assert_eq!(parsed.len(), 1, "expected 1 node for {uri}");
+            assert_eq!(parsed[0].protocol, proto, "protocol mismatch for {uri}");
+            assert_eq!(parsed[0].port, inbound.port, "port mismatch for {uri}");
+            assert_eq!(parsed[0].server, "1.2.3.4", "host mismatch for {uri}");
+            assert_eq!(
+                std::mem::discriminant(&parsed[0].transport),
+                std::mem::discriminant(&transport),
+                "transport mismatch for {uri}"
+            );
+        }
+    }
+
+    #[test]
+    fn filters_disabled_expired_and_overlimit_clients() {
+        use chrono::{Duration, Utc};
+
+        let now = Utc::now();
+        let make_client = |name: &str, enabled: bool, limit_gb: Option<u64>, down: u64, exp| ServerClient {
+            id: Uuid::new_v4(),
+            name: name.to_string(),
+            credential: format!("id-{name}"),
+            flow: None,
+            enabled,
+            limit_gb,
+            expire_at: exp,
+            up_bytes: 0,
+            down_bytes: down,
+        };
+
+        let active = make_client("active", true, Some(10), 1024, Some(now + Duration::days(5)));
+        let disabled = make_client("disabled", false, None, 0, None);
+        let expired = make_client("expired", true, None, 0, Some(now - Duration::hours(1)));
+        let overlimit = make_client("overlimit", true, Some(1), 1024 * 1024 * 1024, None);
+
+        let inbound = ServerInbound {
+            id: Uuid::new_v4(),
+            tag: "vless-443".to_string(),
+            protocol: Protocol::Vless,
+            port: 443,
+            listen: "0.0.0.0".to_string(),
+            transport: Transport::Tcp { header_type: None },
+            reality: None,
+            tls: None,
+            clients: vec![active, disabled, expired, overlimit],
+            enabled: true,
+        };
+
+        let cfg = generate_server_xray_config(&[inbound]);
+        let clients = cfg["inbounds"][1]["settings"]["clients"].as_array().unwrap();
+        assert_eq!(clients.len(), 1);
+        assert_eq!(clients[0]["id"], "id-active");
+    }
 }

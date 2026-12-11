@@ -1,4 +1,6 @@
 use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Result, anyhow};
 use serde_json::Value;
@@ -11,12 +13,39 @@ use super::models::{
     DeployOptions, InboundSpec, RealityServerSettings, SecurityKind, ServerClient, ServerInbound,
     ServiceAction, TlsServerSettings, TransportKind, VpsServer, VpsStatus,
 };
-use super::server_config::generate_server_xray_config;
-use super::ssh::SshSession;
+use super::server_config::{client_xray_email, generate_server_xray_config};
+use super::ssh::{SshSession, get_pooled_session, invalidate_pooled_session};
 
 const REMOTE_XRAY_CONFIG: &str = "/usr/local/etc/xray/config.json";
 const REMOTE_TEMP_CONFIG: &str = "/tmp/rsxray-config-test.json";
 const REMOTE_META_FILE: &str = "/usr/local/etc/xray/rsxray-meta.json";
+const LONG_CMD_TIMEOUT: Duration = Duration::from_secs(180);
+
+async fn pooled_session(server: &VpsServer) -> Result<Arc<SshSession>> {
+    get_pooled_session(
+        &server.host,
+        server.port,
+        &server.username,
+        &server.auth,
+        server.host_key_fingerprint.as_deref(),
+    )
+    .await
+}
+
+fn apply_stats_to_inbounds(inbounds: &mut [ServerInbound], stats: &HashMap<String, (u64, u64)>) {
+    if stats.is_empty() {
+        return;
+    }
+    for ib in inbounds {
+        for cl in &mut ib.clients {
+            let unique_key = client_xray_email(cl);
+            if let Some((up, down)) = stats.get(&unique_key).or_else(|| stats.get(&cl.name)) {
+                cl.up_bytes = cl.up_bytes.saturating_add(*up);
+                cl.down_bytes = cl.down_bytes.saturating_add(*down);
+            }
+        }
+    }
+}
 
 /// Fetches OS, hardware, Xray status, traffic stats, remote meta inbounds, and TOFU fingerprint in one SSH session.
 pub async fn fetch_vps_status_and_stats(
@@ -27,19 +56,21 @@ pub async fn fetch_vps_status_and_stats(
     Option<Vec<ServerInbound>>,
     Option<String>,
 )> {
-    let ssh = SshSession::connect(
-        &server.host,
-        server.port,
-        &server.username,
-        &server.auth,
-        server.host_key_fingerprint.as_deref(),
-    )
-    .await?;
+    let ssh = pooled_session(server).await?;
     let fp = ssh.host_key_fingerprint.clone();
-    let status = query_status_on_session(&ssh).await?;
-    let stats = query_stats_on_session(&ssh).await.unwrap_or_default();
-    let meta = query_meta_on_session(&ssh).await;
-    ssh.disconnect().await;
+    let (status_res, stats_res, meta) = tokio::join!(
+        query_status_on_session(&ssh),
+        query_stats_on_session(&ssh),
+        query_meta_on_session(&ssh),
+    );
+    let status = match status_res {
+        Ok(s) => s,
+        Err(e) => {
+            invalidate_pooled_session(&server.host, server.port, &server.username).await;
+            return Err(e);
+        }
+    };
+    let stats = stats_res.unwrap_or_default();
     Ok((status, stats, meta, fp))
 }
 
@@ -50,17 +81,14 @@ async fn query_meta_on_session(ssh: &SshSession) -> Option<Vec<ServerInbound>> {
 
 /// Fetches OS, hardware, and Xray service status from a VPS over SSH.
 pub async fn fetch_vps_status(server: &VpsServer) -> Result<VpsStatus> {
-    let ssh = SshSession::connect(
-        &server.host,
-        server.port,
-        &server.username,
-        &server.auth,
-        server.host_key_fingerprint.as_deref(),
-    )
-    .await?;
-    let status = query_status_on_session(&ssh).await?;
-    ssh.disconnect().await;
-    Ok(status)
+    let ssh = pooled_session(server).await?;
+    match query_status_on_session(&ssh).await {
+        Ok(status) => Ok(status),
+        Err(e) => {
+            invalidate_pooled_session(&server.host, server.port, &server.username).await;
+            Err(e)
+        }
+    }
 }
 
 async fn query_status_on_session(ssh: &SshSession) -> Result<VpsStatus> {
@@ -70,8 +98,15 @@ echo "XRAY_INSTALLED=$(command -v xray >/dev/null 2>&1 && echo 1 || echo 0)"
 echo "XRAY_ACTIVE=$(systemctl is-active xray 2>/dev/null || echo inactive)"
 echo "XRAY_VER=$(xray version 2>/dev/null | head -n1 | awk '{print $2}')"
 echo "UPTIME=$(uptime -p 2>/dev/null | sed 's/^up //')"
-echo "CPU=$(top -bn1 2>/dev/null | grep -i 'Cpu(s)' | head -n1 | awk '{print $2 + $4}' | tr ',' '.')"
-echo "RAM=$(free -m 2>/dev/null | awk '/Mem:/ {print $3 "/" $2}')"
+S1=$(grep '^cpu ' /proc/stat 2>/dev/null)
+sleep 0.2
+S2=$(grep '^cpu ' /proc/stat 2>/dev/null)
+CPU=$(awk -v a="$S1" -v b="$S2" 'BEGIN{split(a,x," "); split(b,y," "); u1=x[2]+x[3]+x[4]; t1=u1+x[5]+x[6]+x[7]+x[8]; u2=y[2]+y[3]+y[4]; t2=u2+y[5]+y[6]+y[7]+y[8]; if(t2>t1) printf "%.1f", (u2-u1)*100/(t2-t1)}' 2>/dev/null)
+if [ -z "$CPU" ]; then CPU=$(awk '{printf "%.1f", $1*100}' /proc/loadavg 2>/dev/null); fi
+echo "CPU=$CPU"
+RAM=$(awk '/MemTotal:/{t=$2} /MemAvailable:/{a=$2} END{if(t>0) printf "%d/%d", (t-a)/1024, t/1024}' /proc/meminfo 2>/dev/null)
+if [ -z "$RAM" ]; then RAM=$(free -m 2>/dev/null | awk '/Mem:/ {print $3 "/" $2}'); fi
+echo "RAM=$RAM"
 echo "DISK=$(df -BG / 2>/dev/null | awk 'NR==2 {gsub("G","",$3); gsub("G","",$2); print $3 "/" $2}')"
 "#;
 
@@ -120,15 +155,19 @@ echo "DISK=$(df -BG / 2>/dev/null | awk 'NR==2 {gsub("G","",$3); gsub("G","",$2)
 
 async fn query_stats_on_session(ssh: &SshSession) -> Result<HashMap<String, (u64, u64)>> {
     let out = ssh
-        .exec("xray api statsquery --server=127.0.0.1:10085 -pattern 'user>>>'")
+        .exec("xray api statsquery --server=127.0.0.1:10085 -pattern 'user>>>' -reset")
         .await?;
 
-    let mut map: HashMap<String, (u64, u64)> = HashMap::new();
     if out.exit_code != 0 || out.stdout.trim().is_empty() {
-        return Ok(map);
+        return Ok(HashMap::new());
     }
 
-    if let Ok(json) = serde_json::from_str::<Value>(&out.stdout) {
+    Ok(parse_statsquery_json(&out.stdout))
+}
+
+fn parse_statsquery_json(raw: &str) -> HashMap<String, (u64, u64)> {
+    let mut map: HashMap<String, (u64, u64)> = HashMap::new();
+    if let Ok(json) = serde_json::from_str::<Value>(raw) {
         if let Some(stats) = json.get("stat").and_then(|s| s.as_array()) {
             for item in stats {
                 let name = item.get("name").and_then(|v| v.as_str()).unwrap_or_default();
@@ -151,8 +190,7 @@ async fn query_stats_on_session(ssh: &SshSession) -> Result<HashMap<String, (u64
             }
         }
     }
-
-    Ok(map)
+    map
 }
 
 /// Builds a `ServerInbound` from an `InboundSpec`, generating REALITY keys on the remote VPS if needed.
@@ -285,12 +323,17 @@ async fn build_inbound_from_spec(ssh: &SshSession, spec: &InboundSpec) -> Result
 }
 
 /// Validates generated config in `/tmp` before atomically moving it to `/usr/local/etc/xray/config.json`.
+/// Also flushes in-memory Xray traffic counters into `inbounds` before restarting so stats aren't lost.
 async fn atomic_write_and_restart(
     ssh: &SshSession,
-    inbounds: &[ServerInbound],
+    inbounds: &mut [ServerInbound],
     use_sudo: bool,
 ) -> Result<()> {
-    let sudo = if use_sudo { "sudo " } else { "" };
+    if let Ok(stats) = query_stats_on_session(ssh).await {
+        apply_stats_to_inbounds(inbounds, &stats);
+    }
+
+    let sudo = if use_sudo { "sudo -n " } else { "" };
     let config_json = generate_server_xray_config(inbounds);
     let config_str = serde_json::to_string_pretty(&config_json)?;
     let meta_str = serde_json::to_string_pretty(inbounds)?;
@@ -334,7 +377,7 @@ pub async fn deploy_xray_server(
     .await?;
     let fp = ssh.host_key_fingerprint.clone();
     let use_sudo = server.username != "root";
-    let sudo = if use_sudo { "sudo " } else { "" };
+    let sudo = if use_sudo { "sudo -n " } else { "" };
 
     emit("[2/6] Проверка ОС и зависимостей (curl, unzip)...");
     let os_check = ssh
@@ -345,9 +388,12 @@ pub async fn deploy_xray_server(
         os_check.stdout.replace('\n', " | ").trim()
     ));
 
-    ssh.exec(&format!(
-        "command -v curl >/dev/null 2>&1 && command -v unzip >/dev/null 2>&1 || ({sudo}apt-get update -y && {sudo}apt-get install -y curl unzip || {sudo}dnf install -y curl unzip || {sudo}yum install -y curl unzip)"
-    ))
+    ssh.exec_with_timeout(
+        &format!(
+            "command -v curl >/dev/null 2>&1 && command -v unzip >/dev/null 2>&1 || ({sudo}apt-get update -y && {sudo}apt-get install -y curl unzip || {sudo}dnf install -y curl unzip || {sudo}yum install -y curl unzip)"
+        ),
+        LONG_CMD_TIMEOUT,
+    )
     .await?;
 
     let version_arg = opts
@@ -421,7 +467,7 @@ EOF
 {sudo}systemctl daemon-reload"#
     );
 
-    let install_out = ssh.exec(&install_script).await?;
+    let install_out = ssh.exec_with_timeout(&install_script, LONG_CMD_TIMEOUT).await?;
     if install_out.exit_code != 0 {
         ssh.disconnect().await;
         let combined = format!(
@@ -472,7 +518,7 @@ EOF
     emit("[5/6] Проверка config.json и запуск xray.service...");
     let mut all_inbounds = server.inbounds.clone();
     all_inbounds.push(inbound.clone());
-    atomic_write_and_restart(&ssh, &all_inbounds, use_sudo).await?;
+    atomic_write_and_restart(&ssh, &mut all_inbounds, use_sudo).await?;
 
     emit("[6/6] Сбор статуса сервера...");
     let status = query_status_on_session(&ssh).await.unwrap_or(VpsStatus {
@@ -497,16 +543,9 @@ pub async fn add_inbound_on_server(
         return Err(anyhow!("Port {} is already used by another inbound", spec.port));
     }
 
-    let ssh = SshSession::connect(
-        &server.host,
-        server.port,
-        &server.username,
-        &server.auth,
-        server.host_key_fingerprint.as_deref(),
-    )
-    .await?;
+    let ssh = pooled_session(server).await?;
     let use_sudo = server.username != "root";
-    let sudo = if use_sudo { "sudo " } else { "" };
+    let sudo = if use_sudo { "sudo -n " } else { "" };
 
     let inbound = build_inbound_from_spec(&ssh, spec).await?;
 
@@ -521,8 +560,10 @@ pub async fn add_inbound_on_server(
 
     let mut all_inbounds = server.inbounds.clone();
     all_inbounds.push(inbound.clone());
-    atomic_write_and_restart(&ssh, &all_inbounds, use_sudo).await?;
-    ssh.disconnect().await;
+    if let Err(e) = atomic_write_and_restart(&ssh, &mut all_inbounds, use_sudo).await {
+        invalidate_pooled_session(&server.host, server.port, &server.username).await;
+        return Err(e);
+    }
 
     Ok(inbound)
 }
@@ -542,16 +583,9 @@ pub async fn update_inbound_on_server(
         return Err(anyhow!("Port {} is already used by another inbound", spec.port));
     }
 
-    let ssh = SshSession::connect(
-        &server.host,
-        server.port,
-        &server.username,
-        &server.auth,
-        server.host_key_fingerprint.as_deref(),
-    )
-    .await?;
+    let ssh = pooled_session(server).await?;
     let use_sudo = server.username != "root";
-    let sudo = if use_sudo { "sudo " } else { "" };
+    let sudo = if use_sudo { "sudo -n " } else { "" };
 
     let mut updated_inbounds = server.inbounds.clone();
     let existing = updated_inbounds
@@ -648,8 +682,10 @@ pub async fn update_inbound_on_server(
             .await;
     }
 
-    atomic_write_and_restart(&ssh, &updated_inbounds, use_sudo).await?;
-    ssh.disconnect().await;
+    if let Err(e) = atomic_write_and_restart(&ssh, &mut updated_inbounds, use_sudo).await {
+        invalidate_pooled_session(&server.host, server.port, &server.username).await;
+        return Err(e);
+    }
     Ok(updated_inbounds)
 }
 
@@ -658,14 +694,7 @@ pub async fn regenerate_reality_keys(
     server: &VpsServer,
     ib_id: Uuid,
 ) -> Result<Vec<ServerInbound>> {
-    let ssh = SshSession::connect(
-        &server.host,
-        server.port,
-        &server.username,
-        &server.auth,
-        server.host_key_fingerprint.as_deref(),
-    )
-    .await?;
+    let ssh = pooled_session(server).await?;
     let use_sudo = server.username != "root";
 
     let key_out = ssh.exec_checked("xray x25519").await?;
@@ -685,8 +714,10 @@ pub async fn regenerate_reality_keys(
     reality.public_key = public_key;
     reality.short_ids = vec![short_id];
 
-    atomic_write_and_restart(&ssh, &updated_inbounds, use_sudo).await?;
-    ssh.disconnect().await;
+    if let Err(e) = atomic_write_and_restart(&ssh, &mut updated_inbounds, use_sudo).await {
+        invalidate_pooled_session(&server.host, server.port, &server.username).await;
+        return Err(e);
+    }
     Ok(updated_inbounds)
 }
 
@@ -695,16 +726,9 @@ pub async fn upgrade_xray_on_server(
     server: &VpsServer,
     target_version: Option<&str>,
 ) -> Result<VpsStatus> {
-    let ssh = SshSession::connect(
-        &server.host,
-        server.port,
-        &server.username,
-        &server.auth,
-        server.host_key_fingerprint.as_deref(),
-    )
-    .await?;
+    let ssh = pooled_session(server).await?;
     let use_sudo = server.username != "root";
-    let sudo = if use_sudo { "sudo " } else { "" };
+    let sudo = if use_sudo { "sudo -n " } else { "" };
 
     let version_arg = target_version
         .map(str::trim)
@@ -749,68 +773,80 @@ rm -rf /tmp/rsxray-core.zip /tmp/rsxray-dist
 {sudo}systemctl restart xray"#
     );
 
-    let out = ssh.exec(&script).await?;
+    let out = ssh.exec_with_timeout(&script, LONG_CMD_TIMEOUT).await?;
     if out.exit_code != 0 {
-        ssh.disconnect().await;
         return Err(anyhow!("Upgrade failed (exit {}): {}", out.exit_code, out.stderr.trim()));
     }
 
-    let status = query_status_on_session(&ssh).await?;
-    ssh.disconnect().await;
-    Ok(status)
+    query_status_on_session(&ssh).await
+}
+
+/// Stops, disables, and removes Xray-core, its systemd service, and configs from the remote VPS.
+pub async fn uninstall_xray_on_server(server: &VpsServer) -> Result<VpsStatus> {
+    let ssh = pooled_session(server).await?;
+
+    let sudo = if server.username == "root" { "" } else { "sudo -n " };
+    let script = format!(
+        r#"{sudo}systemctl stop xray 2>/dev/null || true
+{sudo}systemctl disable xray 2>/dev/null || true
+{sudo}rm -f /etc/systemd/system/xray.service
+{sudo}systemctl daemon-reload 2>/dev/null || true
+{sudo}rm -rf /usr/local/bin/xray /usr/local/etc/xray /usr/local/share/xray /tmp/rsxray-config-test.json /tmp/rsxray-core.zip /tmp/rsxray-dist"#
+    );
+
+    let out = ssh.exec(&script).await?;
+    if out.exit_code != 0 {
+        return Err(anyhow!(
+            "Uninstall failed (exit {}): {}",
+            out.exit_code,
+            out.stderr.trim()
+        ));
+    }
+
+    query_status_on_session(&ssh).await
 }
 
 /// Syncs the local `VpsServer.inbounds` to the remote VPS, validates, and restarts Xray.
 pub async fn sync_server_config(server: &VpsServer) -> Result<Vec<ServerInbound>> {
-    let ssh = SshSession::connect(
-        &server.host,
-        server.port,
-        &server.username,
-        &server.auth,
-        server.host_key_fingerprint.as_deref(),
-    )
-    .await?;
+    let ssh = pooled_session(server).await?;
     let use_sudo = server.username != "root";
-    atomic_write_and_restart(&ssh, &server.inbounds, use_sudo).await?;
-    ssh.disconnect().await;
-    Ok(server.inbounds.clone())
+    let mut inbounds = server.inbounds.clone();
+    if let Err(e) = atomic_write_and_restart(&ssh, &mut inbounds, use_sudo).await {
+        invalidate_pooled_session(&server.host, server.port, &server.username).await;
+        return Err(e);
+    }
+    Ok(inbounds)
 }
 
 /// Starts, stops, or restarts `xray.service` on the remote VPS.
 pub async fn control_xray_service(server: &VpsServer, action: ServiceAction) -> Result<()> {
-    let ssh = SshSession::connect(
-        &server.host,
-        server.port,
-        &server.username,
-        &server.auth,
-        server.host_key_fingerprint.as_deref(),
-    )
-    .await?;
-    let sudo = if server.username == "root" { "" } else { "sudo " };
+    let ssh = pooled_session(server).await?;
+    let sudo = if server.username == "root" { "" } else { "sudo -n " };
     let verb = match action {
         ServiceAction::Start => "start",
         ServiceAction::Stop => "stop",
         ServiceAction::Restart => "restart",
     };
-    ssh.exec_checked(&format!("{sudo}systemctl {verb} xray")).await?;
-    ssh.disconnect().await;
+    if let Err(e) = ssh.exec_checked(&format!("{sudo}systemctl {verb} xray")).await {
+        invalidate_pooled_session(&server.host, server.port, &server.username).await;
+        return Err(e);
+    }
     Ok(())
 }
 
 /// Fetches recent `xray.service` journald logs from the remote VPS.
 pub async fn fetch_xray_logs(server: &VpsServer, lines: usize) -> Result<String> {
-    let ssh = SshSession::connect(
-        &server.host,
-        server.port,
-        &server.username,
-        &server.auth,
-        server.host_key_fingerprint.as_deref(),
-    )
-    .await?;
-    let out = ssh
+    let ssh = pooled_session(server).await?;
+    let out = match ssh
         .exec(&format!("journalctl -u xray -n {} --no-pager", lines))
-        .await?;
-    ssh.disconnect().await;
+        .await
+    {
+        Ok(o) => o,
+        Err(e) => {
+            invalidate_pooled_session(&server.host, server.port, &server.username).await;
+            return Err(e);
+        }
+    };
     Ok(if out.stdout.trim().is_empty() {
         out.stderr
     } else {
@@ -838,5 +874,39 @@ fn parse_x25519_output(output: &str) -> Result<(String, String)> {
     match (priv_key, pub_key) {
         (Some(p), Some(pub_k)) if !p.is_empty() && !pub_k.is_empty() => Ok((p, pub_k)),
         _ => Err(anyhow!("Failed to parse x25519 keys from output: {}", output)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_xray_statsquery_json() {
+        let raw = r#"{
+            "stat": [
+                { "name": "user>>>alice>>>traffic>>>uplink", "value": "12345" },
+                { "name": "user>>>alice>>>traffic>>>downlink", "value": 67890 },
+                { "name": "inbound>>>api>>>traffic>>>uplink", "value": 999 }
+            ]
+        }"#;
+        let parsed = parse_statsquery_json(raw);
+        assert_eq!(parsed.get("alice"), Some(&(12345, 67890)));
+        assert_eq!(parsed.len(), 1);
+    }
+
+    #[test]
+    fn parses_x25519_legacy_and_new_formats() {
+        let legacy = "Private key: priv_123\nPublic key: pub_456\n";
+        assert_eq!(
+            parse_x25519_output(legacy).unwrap(),
+            ("priv_123".to_string(), "pub_456".to_string())
+        );
+
+        let modern = "PrivateKey: priv_abc\nPassword: pub_xyz\nHash32: ignored\n";
+        assert_eq!(
+            parse_x25519_output(modern).unwrap(),
+            ("priv_abc".to_string(), "pub_xyz".to_string())
+        );
     }
 }

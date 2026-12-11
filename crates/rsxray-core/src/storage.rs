@@ -60,3 +60,28 @@ impl Storage {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn loads_legacy_state_without_vps_servers() {
+        let legacy_json = r#"{
+            "settings": {
+                "language": "Russian",
+                "routing_mode": "BypassLanAndRu",
+                "connection_mode": "SystemProxy",
+                "socks_port": 10808,
+                "http_port": 10809,
+                "ping_interval_secs": 30
+            },
+            "nodes": [],
+            "subscriptions": []
+        }"#;
+
+        let data: AppData = serde_json::from_str(legacy_json).expect("legacy state should parse");
+        assert!(data.vps_servers.is_empty());
+        assert_eq!(data.settings.socks_port, 10808);
+    }
+}

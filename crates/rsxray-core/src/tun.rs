@@ -1,5 +1,5 @@
 use std::io::{Cursor, Read};
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
@@ -394,6 +394,21 @@ async fn download_bytes_with_fallback(
     bail!("Download failed for {url}")
 }
 
+fn is_bogus_resolved_ipv4(ip: Ipv4Addr, original_host: &str) -> bool {
+    let oct = ip.octets();
+    // RFC 2544 benchmarking block commonly used as FakeIP by Clash/sing-box/OpenWrt proxies.
+    let is_fake_ip = oct[0] == 198 && (oct[1] == 18 || oct[1] == 19);
+    // 0.0.0.0/8 sinkhole addresses (AdGuard / Pi-hole / DNS blockers).
+    let is_unspecified_net = oct[0] == 0;
+    let is_explicit_localhost = original_host.eq_ignore_ascii_case("localhost")
+        || original_host
+            .parse::<Ipv4Addr>()
+            .is_ok_and(|addr| addr.is_loopback());
+    let is_sinkhole_loopback = ip.is_loopback() && !is_explicit_localhost;
+
+    is_fake_ip || is_unspecified_net || is_sinkhole_loopback
+}
+
 pub async fn resolve_ipv4(host: &str) -> Vec<String> {
     if let Ok(ip) = host.parse::<IpAddr>() {
         return match ip {
@@ -401,18 +416,213 @@ pub async fn resolve_ipv4(host: &str) -> Vec<String> {
             IpAddr::V6(_) => Vec::new(),
         };
     }
+
     let mut ips = Vec::new();
     if let Ok(addrs) = tokio::net::lookup_host((host, 443)).await {
         for addr in addrs {
             if let IpAddr::V4(v4) = addr.ip() {
-                let s = v4.to_string();
-                if !ips.contains(&s) {
-                    ips.push(s);
+                if !is_bogus_resolved_ipv4(v4, host) {
+                    let s = v4.to_string();
+                    if !ips.contains(&s) {
+                        ips.push(s);
+                    }
+                }
+            }
+        }
+    }
+
+    if !ips.is_empty() {
+        return ips;
+    }
+
+    // System DNS returned only FakeIP/sinkhole or failed; fall back to DoH and direct UDP DNS.
+    let doh_ips = resolve_via_doh_fallback(host).await;
+    if !doh_ips.is_empty() {
+        return doh_ips;
+    }
+
+    resolve_via_udp_dns(host).await
+}
+
+fn parse_doh_json(body: &str, host: &str) -> Vec<String> {
+    let mut ips = Vec::new();
+    let Ok(json) = serde_json::from_str::<serde_json::Value>(body) else {
+        return ips;
+    };
+    let Some(answers) = json.get("Answer").and_then(|v| v.as_array()) else {
+        return ips;
+    };
+    for ans in answers {
+        let rtype = ans.get("type").and_then(|v| v.as_u64()).unwrap_or(0);
+        if rtype != 1 {
+            continue;
+        }
+        if let Some(data) = ans.get("data").and_then(|v| v.as_str()) {
+            if let Ok(ip) = data.trim().parse::<Ipv4Addr>() {
+                if !is_bogus_resolved_ipv4(ip, host) {
+                    let s = ip.to_string();
+                    if !ips.contains(&s) {
+                        ips.push(s);
+                    }
                 }
             }
         }
     }
     ips
+}
+
+async fn resolve_via_doh_fallback(host: &str) -> Vec<String> {
+    let Ok(client) = reqwest::Client::builder()
+        .timeout(Duration::from_secs(3))
+        .no_proxy()
+        .build()
+    else {
+        return Vec::new();
+    };
+
+    let encoded_host: String = url::form_urlencoded::byte_serialize(host.as_bytes()).collect();
+    let endpoints = [
+        format!("https://1.1.1.1/dns-query?name={encoded_host}&type=A"),
+        format!("https://dns.google/resolve?name={encoded_host}&type=A"),
+        format!("https://dns.alidns.com/resolve?name={encoded_host}&type=A"),
+    ];
+
+    for url in endpoints {
+        let resp = client
+            .get(&url)
+            .header("Accept", "application/dns-json")
+            .send()
+            .await;
+        if let Ok(r) = resp {
+            if r.status().is_success() {
+                if let Ok(text) = r.text().await {
+                    let ips = parse_doh_json(&text, host);
+                    if !ips.is_empty() {
+                        return ips;
+                    }
+                }
+            }
+        }
+    }
+    Vec::new()
+}
+
+fn build_dns_a_query(host: &str, tx_id: u16) -> Option<Vec<u8>> {
+    let trimmed = host.trim().trim_end_matches('.');
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut pkt = Vec::with_capacity(64);
+    pkt.extend_from_slice(&tx_id.to_be_bytes());
+    pkt.extend_from_slice(&[0x01, 0x00]); // standard query, recursion desired
+    pkt.extend_from_slice(&[0x00, 0x01]); // QDCOUNT = 1
+    pkt.extend_from_slice(&[0x00, 0x00, 0x00, 0x00, 0x00, 0x00]); // AN/NS/AR = 0
+
+    for label in trimmed.split('.') {
+        let bytes = label.as_bytes();
+        if bytes.is_empty() || bytes.len() > 63 {
+            return None;
+        }
+        pkt.push(bytes.len() as u8);
+        pkt.extend_from_slice(bytes);
+    }
+    pkt.push(0x00);
+    pkt.extend_from_slice(&[0x00, 0x01]); // QTYPE = A
+    pkt.extend_from_slice(&[0x00, 0x01]); // QCLASS = IN
+    Some(pkt)
+}
+
+fn skip_dns_name(buf: &[u8], mut pos: usize) -> Option<usize> {
+    let mut steps = 0;
+    while pos < buf.len() && steps < 64 {
+        let len = buf[pos];
+        if len == 0 {
+            return Some(pos + 1);
+        }
+        if (len & 0xC0) == 0xC0 {
+            return (pos + 2 <= buf.len()).then_some(pos + 2);
+        }
+        pos = pos.checked_add(1 + len as usize)?;
+        steps += 1;
+    }
+    None
+}
+
+fn parse_dns_a_response(buf: &[u8], expected_tx_id: u16, host: &str) -> Vec<String> {
+    let mut ips = Vec::new();
+    if buf.len() < 12 {
+        return ips;
+    }
+    let tx_id = u16::from_be_bytes([buf[0], buf[1]]);
+    if tx_id != expected_tx_id {
+        return ips;
+    }
+    let qd_count = u16::from_be_bytes([buf[4], buf[5]]);
+    let an_count = u16::from_be_bytes([buf[6], buf[7]]);
+
+    let mut pos = 12;
+    for _ in 0..qd_count {
+        let Some(next) = skip_dns_name(buf, pos) else {
+            return ips;
+        };
+        pos = next + 4;
+        if pos > buf.len() {
+            return ips;
+        }
+    }
+
+    for _ in 0..an_count {
+        let Some(next) = skip_dns_name(buf, pos) else {
+            break;
+        };
+        pos = next;
+        if pos + 10 > buf.len() {
+            break;
+        }
+        let rtype = u16::from_be_bytes([buf[pos], buf[pos + 1]]);
+        let rdlength = u16::from_be_bytes([buf[pos + 8], buf[pos + 9]]) as usize;
+        pos += 10;
+        if pos + rdlength > buf.len() {
+            break;
+        }
+        if rtype == 1 && rdlength == 4 {
+            let ip = Ipv4Addr::new(buf[pos], buf[pos + 1], buf[pos + 2], buf[pos + 3]);
+            if !is_bogus_resolved_ipv4(ip, host) {
+                let s = ip.to_string();
+                if !ips.contains(&s) {
+                    ips.push(s);
+                }
+            }
+        }
+        pos += rdlength;
+    }
+    ips
+}
+
+async fn resolve_via_udp_dns(host: &str) -> Vec<String> {
+    let tx_id: u16 = 0x5258;
+    let Some(query) = build_dns_a_query(host, tx_id) else {
+        return Vec::new();
+    };
+    let Ok(socket) = tokio::net::UdpSocket::bind("0.0.0.0:0").await else {
+        return Vec::new();
+    };
+    let servers = ["77.88.8.8:53", "1.1.1.1:53", "8.8.8.8:53"];
+    let mut buf = [0u8; 512];
+    for srv in servers {
+        if socket.send_to(&query, srv).await.is_err() {
+            continue;
+        }
+        if let Ok(Ok((len, _))) =
+            tokio::time::timeout(Duration::from_secs(2), socket.recv_from(&mut buf)).await
+        {
+            let ips = parse_dns_a_response(&buf[..len], tx_id, host);
+            if !ips.is_empty() {
+                return ips;
+            }
+        }
+    }
+    Vec::new()
 }
 
 #[cfg(windows)]
@@ -621,4 +831,46 @@ fn extract_wintun_zip(zip_bytes: &[u8], out_dll: &Path) -> Result<()> {
         }
     }
     bail!("wintun.dll ({target_suffix}) not found in archive")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn filters_fakeip_and_sinkhole_ipv4() {
+        assert!(is_bogus_resolved_ipv4(Ipv4Addr::new(198, 18, 34, 131), "undravel.com"));
+        assert!(is_bogus_resolved_ipv4(Ipv4Addr::new(198, 19, 0, 1), "example.com"));
+        assert!(is_bogus_resolved_ipv4(Ipv4Addr::new(0, 0, 0, 0), "example.com"));
+        assert!(is_bogus_resolved_ipv4(Ipv4Addr::new(127, 0, 0, 1), "example.com"));
+        assert!(!is_bogus_resolved_ipv4(Ipv4Addr::new(127, 0, 0, 1), "localhost"));
+        assert!(!is_bogus_resolved_ipv4(Ipv4Addr::new(132, 243, 167, 181), "undravel.com"));
+        assert!(!is_bogus_resolved_ipv4(Ipv4Addr::new(192, 168, 1, 10), "nas.local"));
+    }
+
+    #[test]
+    fn parses_doh_json_and_filters_fakeip() {
+        let json = r#"{
+            "Status": 0,
+            "Answer": [
+                {"name": "undravel.com.", "type": 1, "data": "198.18.34.131"},
+                {"name": "undravel.com.", "type": 1, "data": "132.243.167.181"}
+            ]
+        }"#;
+        assert_eq!(parse_doh_json(json, "undravel.com"), vec!["132.243.167.181"]);
+    }
+
+    #[test]
+    fn parses_udp_dns_a_response() {
+        let tx_id = 0x5258u16;
+        let mut pkt = build_dns_a_query("a.co", tx_id).unwrap();
+        pkt[6] = 0x00;
+        pkt[7] = 0x01; // ANCOUNT = 1
+        pkt.extend_from_slice(&[0xC0, 0x0C]); // pointer to QNAME
+        pkt.extend_from_slice(&[0x00, 0x01, 0x00, 0x01]); // A, IN
+        pkt.extend_from_slice(&[0x00, 0x00, 0x00, 0x3C]); // TTL 60
+        pkt.extend_from_slice(&[0x00, 0x04]); // RDLENGTH 4
+        pkt.extend_from_slice(&[132, 243, 167, 181]);
+        assert_eq!(parse_dns_a_response(&pkt, tx_id, "a.co"), vec!["132.243.167.181"]);
+    }
 }
