@@ -3,7 +3,7 @@ chcp 65001 >nul
 cd /d "%~dp0"
 
 echo Building RsXray (release)...
-cargo build --release -p rsxray-ui
+cargo build --release --workspace
 
 if %ERRORLEVEL% neq 0 (
     echo.

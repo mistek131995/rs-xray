@@ -1,0 +1,17 @@
+[package]
+name = "rsxray-service"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "rsxray-service"
+path = "src/main.rs"
+
+[dependencies]
+rsxray-core = { path = "../rsxray-core" }
+tokio = { workspace = true }
+serde_json = { workspace = true }
+anyhow = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-service = "0.7"

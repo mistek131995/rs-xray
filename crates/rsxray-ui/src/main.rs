@@ -21,6 +21,14 @@ use rsxray_core::models::{
     Subscription as SubModel,
 };
 use rsxray_core::parser::{fetch_subscription, parse_nodes_from_text};
+use rsxray_core::routing_lists::{
+    ALLOW_DOMAINS_PRESETS, AllowDomainsStats, append_custom_rules, cached_stats,
+    load_cached_rules, normalize_custom_rule, sync_allow_domains_lists,
+};
+use rsxray_core::service_client::{
+    ServiceRequest, install_service_elevated, is_service_running, send_request,
+    uninstall_service_elevated,
+};
 use rsxray_core::storage::{AppData, Storage};
 use rsxray_core::sysproxy::set_system_proxy;
 use rsxray_core::tun::TunManager;
@@ -32,7 +40,7 @@ use rsxray_core::vps::manager::{
 use rsxray_core::vps::models::ServerClient;
 use rsxray_core::vps::server_config::{client_xray_email, to_proxy_node};
 use rsxray_core::vps::ssh::invalidate_pooled_session;
-use rsxray_core::xray::config::generate_xray_config;
+use rsxray_core::xray::config::generate_xray_config_with_lists;
 use rsxray_core::xray::manager::{
     CoreManager, measure_proxy_url_latency, measure_tcp_latency, query_traffic_stats,
 };
@@ -135,6 +143,11 @@ struct App {
     log_rx: Arc<Mutex<Option<mpsc::UnboundedReceiver<String>>>>,
     tray_state: Option<TrayState>,
     vps_panel: VpsPanelState,
+    allow_domains_stats: AllowDomainsStats,
+    is_syncing_allow_domains: bool,
+    custom_rule_input: String,
+    service_running: bool,
+    is_service_busy: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -162,9 +175,19 @@ enum Message {
     ToggleSubCollapse(Uuid),
     ToggleManualCollapse,
     SelectRoutingMode(RoutingMode),
+    ToggleAllowDomainsList(String),
+    SyncAllowDomainsLists,
+    AllowDomainsSynced(Result<AllowDomainsStats, String>),
+    CustomRuleInputChanged(String),
+    AddCustomRule,
+    RemoveCustomRule(String),
     SelectConnectionMode(ConnectionMode),
     SelectPingInterval(u64),
     RestartAsAdmin,
+    InstallService,
+    UninstallService,
+    ServiceActionFinished(Result<bool, String>),
+    ServiceStatusChecked(bool),
     SelectLanguage(Language),
     SelectCoreVersion(String),
     FetchReleases,
@@ -205,6 +228,9 @@ impl App {
 
         let tray_state = Self::create_tray(data.settings.language);
 
+        let allow_domains_stats =
+            cached_stats(storage.data_dir(), &data.settings.allow_domains_lists);
+
         let mut app = Self {
             tab: Tab::Dashboard,
             storage,
@@ -233,6 +259,11 @@ impl App {
             log_rx: Arc::new(Mutex::new(Some(log_rx))),
             tray_state,
             vps_panel: VpsPanelState::default(),
+            allow_domains_stats,
+            is_syncing_allow_domains: false,
+            custom_rule_input: String::new(),
+            service_running: false,
+            is_service_busy: false,
         };
 
         if app.data.settings.active_core_version.is_none() {
@@ -241,7 +272,10 @@ impl App {
             }
         }
 
-        (app, Task::none())
+        (
+            app,
+            Task::perform(is_service_running(), Message::ServiceStatusChecked),
+        )
     }
 
     fn create_tray(lang: Language) -> Option<TrayState> {
@@ -323,14 +357,31 @@ impl App {
             return Task::none();
         };
 
-        if self.data.settings.connection_mode == ConnectionMode::Tun && !self.is_elevated {
+        if self.data.settings.connection_mode == ConnectionMode::Tun
+            && !self.is_elevated
+            && !self.service_running
+        {
             self.status_message = s.status_tun_requires_admin.to_string();
             return Task::none();
         }
 
         self.is_busy = true;
         self.status_message = format!("{} {}...", s.status_connecting, node.name);
-        let mut config = generate_xray_config(&node, &self.data.settings);
+        let allow_domains_rules = if self.data.settings.routing_mode == RoutingMode::AllowDomains {
+            let mut rules = load_cached_rules(
+                self.storage.data_dir(),
+                &self.data.settings.allow_domains_lists,
+            );
+            append_custom_rules(&mut rules, &self.data.settings.custom_allow_domains);
+            Some(rules)
+        } else {
+            None
+        };
+        let mut config = generate_xray_config_with_lists(
+            &node,
+            &self.data.settings,
+            allow_domains_rules.as_ref(),
+        );
         let mgr = self.core_manager.clone();
         let tun = self.tun_manager.clone();
         let log_tx = self.log_tx.clone();
@@ -340,9 +391,26 @@ impl App {
         let server_host = node.server.clone();
 
         let data_dir = self.storage.data_dir().to_path_buf();
+        let use_service = self.service_running && !self.is_elevated;
         Task::perform(
             async move {
                 let resolved_ips = rsxray_core::tun::resolve_ipv4(&server_host).await;
+                if conn_mode == ConnectionMode::Tun {
+                    if let Some(iface) = rsxray_core::tun::detect_default_interface_name().await {
+                        if let Some(outbounds) = config["outbounds"].as_array_mut() {
+                            for ob in outbounds.iter_mut() {
+                                if ob["tag"] == "direct" {
+                                    ob["streamSettings"] = serde_json::json!({
+                                        "sockopt": {
+                                            "interface": iface
+                                        }
+                                    });
+                                }
+                            }
+                        }
+                        let _ = log_tx.send(format!("[TUN] Direct outbound bound to interface: {iface}"));
+                    }
+                }
                 if let Some(first_ip) = resolved_ips.first() {
                     config["dns"] = serde_json::json!({
                         "hosts": {
@@ -377,16 +445,40 @@ impl App {
                             mgr.lock().await.stop().await;
                             return Err(e.to_string());
                         }
-                        let mut tun_guard = tun.lock().await;
-                        if tun_guard.is_running() {
-                            tun_guard.update_bypass_routes(&resolved_ips).await;
-                        } else if let Err(e) = tun_guard
-                            .start(resolved_ips, socks_port, log_tx)
+                        if use_service {
+                            match send_request(ServiceRequest::StartTun {
+                                data_dir: data_dir.to_string_lossy().to_string(),
+                                socks_port,
+                                bypass_ips: resolved_ips,
+                            })
                             .await
-                        {
-                            drop(tun_guard);
-                            mgr.lock().await.stop().await;
-                            return Err(e.to_string());
+                            {
+                                Ok(resp) => {
+                                    for l in resp.logs {
+                                        let _ = log_tx.send(l);
+                                    }
+                                    if !resp.ok {
+                                        mgr.lock().await.stop().await;
+                                        return Err(resp.message);
+                                    }
+                                }
+                                Err(e) => {
+                                    mgr.lock().await.stop().await;
+                                    return Err(format!("{e:#}"));
+                                }
+                            }
+                        } else {
+                            let mut tun_guard = tun.lock().await;
+                            if tun_guard.is_running() {
+                                tun_guard.update_bypass_routes(&resolved_ips).await;
+                            } else if let Err(e) = tun_guard
+                                .start(resolved_ips, socks_port, log_tx)
+                                .await
+                            {
+                                drop(tun_guard);
+                                mgr.lock().await.stop().await;
+                                return Err(e.to_string());
+                            }
                         }
                     }
                     ConnectionMode::SystemProxy => {
@@ -407,8 +499,12 @@ impl App {
         let mgr = self.core_manager.clone();
         let tun = self.tun_manager.clone();
         let http_port = self.data.settings.http_port;
+        let use_service = self.service_running;
         Task::perform(
             async move {
+                if use_service {
+                    let _ = send_request(ServiceRequest::StopTun).await;
+                }
                 tun.lock().await.stop().await;
                 mgr.lock().await.stop().await;
                 let _ = set_system_proxy(false, http_port);
@@ -464,7 +560,7 @@ impl App {
                     self.pending_reconnect = true;
                     self.status_message = s.status_reconnecting.to_string();
                     if self.data.settings.connection_mode == ConnectionMode::Tun
-                        && self.tun_manager.blocking_lock().is_running()
+                        && (self.tun_manager.blocking_lock().is_running() || self.service_running)
                     {
                         // Hot-swap: keep TUN adapter up, only restart xray-core
                         self.is_busy = true;
@@ -787,8 +883,136 @@ impl App {
             Message::SelectRoutingMode(mode) => {
                 self.data.settings.routing_mode = mode;
                 self.save_data();
+                if mode == RoutingMode::AllowDomains
+                    && self.allow_domains_stats.domain_count == 0
+                    && self.allow_domains_stats.ip_count == 0
+                    && !self.is_syncing_allow_domains
+                {
+                    return self.update(Message::SyncAllowDomainsLists);
+                }
                 if self.is_connected {
                     return self.update(Message::Reconnect);
+                }
+                Task::none()
+            }
+            Message::ToggleAllowDomainsList(path) => {
+                if let Some(pos) = self
+                    .data
+                    .settings
+                    .allow_domains_lists
+                    .iter()
+                    .position(|p| p == &path)
+                {
+                    self.data.settings.allow_domains_lists.remove(pos);
+                } else {
+                    self.data.settings.allow_domains_lists.push(path);
+                }
+                self.save_data();
+                self.allow_domains_stats = cached_stats(
+                    self.storage.data_dir(),
+                    &self.data.settings.allow_domains_lists,
+                );
+                if self.data.settings.routing_mode == RoutingMode::AllowDomains {
+                    if self.allow_domains_stats.list_count
+                        < self.data.settings.allow_domains_lists.len()
+                        && !self.is_syncing_allow_domains
+                    {
+                        return self.update(Message::SyncAllowDomainsLists);
+                    }
+                    if self.is_connected {
+                        return self.update(Message::Reconnect);
+                    }
+                }
+                Task::none()
+            }
+            Message::SyncAllowDomainsLists => {
+                if self.is_syncing_allow_domains {
+                    return Task::none();
+                }
+                let s = i18n::tr(self.data.settings.language);
+                self.is_syncing_allow_domains = true;
+                self.status_message = s.allow_domains_syncing.to_string();
+                let data_dir = self.storage.data_dir().to_path_buf();
+                let lists = self.data.settings.allow_domains_lists.clone();
+                Task::perform(
+                    async move {
+                        sync_allow_domains_lists(&data_dir, &lists)
+                            .await
+                            .map_err(|e| format!("{e:#}"))
+                    },
+                    Message::AllowDomainsSynced,
+                )
+            }
+            Message::AllowDomainsSynced(res) => {
+                let s = i18n::tr(self.data.settings.language);
+                self.is_syncing_allow_domains = false;
+                match res {
+                    Ok(stats) => {
+                        self.allow_domains_stats = stats;
+                        self.status_message = format!(
+                            "allow-domains: {} / {} IP",
+                            stats.domain_count, stats.ip_count
+                        );
+                        if self.is_connected
+                            && self.data.settings.routing_mode == RoutingMode::AllowDomains
+                        {
+                            return self.update(Message::Reconnect);
+                        }
+                    }
+                    Err(err) => {
+                        self.status_message = format!("{}: {err}", s.status_error_prefix);
+                    }
+                }
+                Task::none()
+            }
+            Message::CustomRuleInputChanged(val) => {
+                self.custom_rule_input = val;
+                Task::none()
+            }
+            Message::AddCustomRule => {
+                let mut added = false;
+                for token in self
+                    .custom_rule_input
+                    .split(|c: char| c == ',' || c == ';' || c.is_whitespace())
+                {
+                    let Some(normalized) = normalize_custom_rule(token) else {
+                        continue;
+                    };
+                    if !self
+                        .data
+                        .settings
+                        .custom_allow_domains
+                        .iter()
+                        .any(|e| e.eq_ignore_ascii_case(&normalized))
+                    {
+                        self.data.settings.custom_allow_domains.push(normalized);
+                        added = true;
+                    }
+                }
+                self.custom_rule_input.clear();
+                if added {
+                    self.save_data();
+                    if self.is_connected
+                        && self.data.settings.routing_mode == RoutingMode::AllowDomains
+                    {
+                        return self.update(Message::Reconnect);
+                    }
+                }
+                Task::none()
+            }
+            Message::RemoveCustomRule(entry) => {
+                let prev_len = self.data.settings.custom_allow_domains.len();
+                self.data
+                    .settings
+                    .custom_allow_domains
+                    .retain(|e| e != &entry);
+                if self.data.settings.custom_allow_domains.len() != prev_len {
+                    self.save_data();
+                    if self.is_connected
+                        && self.data.settings.routing_mode == RoutingMode::AllowDomains
+                    {
+                        return self.update(Message::Reconnect);
+                    }
                 }
                 Task::none()
             }
@@ -804,13 +1028,73 @@ impl App {
                 self.data.settings.enable_tun = mode == ConnectionMode::Tun;
                 self.save_data();
 
-                if mode == ConnectionMode::Tun && !self.is_elevated {
+                if mode == ConnectionMode::Tun && !self.is_elevated && !self.service_running {
                     self.status_message = s.status_tun_requires_admin.to_string();
-                    return Task::none();
+                    return Task::perform(is_service_running(), Message::ServiceStatusChecked);
                 }
                 if self.is_connected {
                     return self.update(Message::Reconnect);
                 }
+                Task::none()
+            }
+            Message::InstallService => {
+                if self.is_service_busy {
+                    return Task::none();
+                }
+                let s = i18n::tr(self.data.settings.language);
+                self.is_service_busy = true;
+                self.status_message = s.service_installing.to_string();
+                Task::perform(
+                    async move {
+                        let res = tokio::task::spawn_blocking(install_service_elevated)
+                            .await
+                            .map_err(|e| e.to_string())
+                            .and_then(|r| r.map_err(|e| format!("{e:#}")));
+                        res?;
+                        tokio::time::sleep(Duration::from_millis(500)).await;
+                        Ok(is_service_running().await)
+                    },
+                    Message::ServiceActionFinished,
+                )
+            }
+            Message::UninstallService => {
+                if self.is_service_busy {
+                    return Task::none();
+                }
+                self.is_service_busy = true;
+                Task::perform(
+                    async move {
+                        let _ = send_request(ServiceRequest::StopTun).await;
+                        let res = tokio::task::spawn_blocking(uninstall_service_elevated)
+                            .await
+                            .map_err(|e| e.to_string())
+                            .and_then(|r| r.map_err(|e| format!("{e:#}")));
+                        res?;
+                        Ok(false)
+                    },
+                    Message::ServiceActionFinished,
+                )
+            }
+            Message::ServiceActionFinished(res) => {
+                let s = i18n::tr(self.data.settings.language);
+                self.is_service_busy = false;
+                match res {
+                    Ok(running) => {
+                        self.service_running = running;
+                        self.status_message = if running {
+                            s.service_installed_msg.to_string()
+                        } else {
+                            s.service_uninstalled_msg.to_string()
+                        };
+                    }
+                    Err(err) => {
+                        self.status_message = format!("{}: {err}", s.status_error_prefix);
+                    }
+                }
+                Task::none()
+            }
+            Message::ServiceStatusChecked(running) => {
+                self.service_running = running;
                 Task::none()
             }
             Message::RestartAsAdmin => {
@@ -2209,6 +2493,7 @@ impl App {
         let routing_modes = vec![
             i18n::routing_label(lang, RoutingMode::GlobalProxy).to_string(),
             i18n::routing_label(lang, RoutingMode::BypassLanAndRu).to_string(),
+            i18n::routing_label(lang, RoutingMode::AllowDomains).to_string(),
         ];
         let active_routing_label =
             i18n::routing_label(lang, self.data.settings.routing_mode).to_string();
@@ -2272,6 +2557,7 @@ impl App {
 
         let needs_admin_for_tun = self.data.settings.connection_mode == ConnectionMode::Tun
             && !self.is_elevated
+            && !self.service_running
             && !self.is_connected;
 
         let primary_action_btn: Element<'_, Message> = if needs_admin_for_tun {
@@ -2310,31 +2596,46 @@ impl App {
 
         let admin_banner: Element<'_, Message> = if needs_admin_for_tun {
             container(
-                row![
-                    icons::render(
-                        icons::ICON_SHIELD_ALERT,
-                        18.0,
-                        Color::from_rgb(0.98, 0.72, 0.25),
-                    ),
-                    column![
-                        text(s.tun_admin_banner_title)
-                            .size(12)
-                            .color(Color::from_rgb(0.98, 0.85, 0.55)),
-                        text(s.tun_admin_banner_desc)
-                            .size(11)
-                            .color(Color::from_rgb(0.76, 0.78, 0.84)),
+                column![
+                    row![
+                        icons::render(
+                            icons::ICON_SHIELD_ALERT,
+                            18.0,
+                            Color::from_rgb(0.98, 0.72, 0.25),
+                        ),
+                        column![
+                            text(s.tun_admin_banner_title)
+                                .size(12)
+                                .color(Color::from_rgb(0.98, 0.85, 0.55)),
+                            text(s.tun_admin_banner_desc)
+                                .size(11)
+                                .color(Color::from_rgb(0.76, 0.78, 0.84)),
+                        ]
+                        .spacing(2)
+                        .width(Length::Fill),
                     ]
-                    .spacing(2)
-                    .width(Length::Fill),
-                    button(text(s.btn_switch_system_proxy).size(12))
-                        .padding([6, 10])
-                        .style(dark_surface_button)
-                        .on_press(Message::SelectConnectionMode(ConnectionMode::SystemProxy)),
+                    .spacing(10)
+                    .align_y(Alignment::Center),
+                    row![
+                        button(text(s.btn_install_service).size(12))
+                            .padding([6, 12])
+                            .style(button::primary)
+                            .on_press_maybe(if self.is_service_busy {
+                                None
+                            } else {
+                                Some(Message::InstallService)
+                            }),
+                        button(text(s.btn_switch_system_proxy).size(12))
+                            .padding([6, 10])
+                            .style(dark_surface_button)
+                            .on_press(Message::SelectConnectionMode(ConnectionMode::SystemProxy)),
+                    ]
+                    .spacing(8)
+                    .wrap(),
                 ]
-                .spacing(10)
-                .align_y(Alignment::Center),
+                .spacing(10),
             )
-            .padding([10, 14])
+            .padding([12, 14])
             .width(Length::Fill)
             .style(|_| container::Style {
                 background: Some(Background::Color(Color::from_rgb(0.20, 0.14, 0.10))),
@@ -2366,7 +2667,7 @@ impl App {
                         };
                         Message::SelectConnectionMode(mode)
                     })
-                    .width(175),
+                    .width(165),
                     tooltip(
                         container(icons::render(
                             icons::ICON_HELP,
@@ -2409,14 +2710,16 @@ impl App {
                     .size(11)
                     .color(Color::from_rgb(0.55, 0.60, 0.68)),
                 pick_list(routing_modes, Some(active_routing_label), move |label| {
-                    let mode = if label == "Global Proxy" || label == "Весь трафик" {
+                    let mode = if label == i18n::routing_label(lang, RoutingMode::GlobalProxy) {
                         RoutingMode::GlobalProxy
-                    } else {
+                    } else if label == i18n::routing_label(lang, RoutingMode::BypassLanAndRu) {
                         RoutingMode::BypassLanAndRu
+                    } else {
+                        RoutingMode::AllowDomains
                     };
                     Message::SelectRoutingMode(mode)
                 })
-                .width(185),
+                .width(205),
             ]
             .spacing(4),
             column![
@@ -2432,6 +2735,62 @@ impl App {
                 .width(135),
             ]
             .spacing(4),
+            if self.data.settings.connection_mode == ConnectionMode::Tun && self.service_running {
+                Element::from(
+                    row![
+                        container(
+                            row![
+                                container(Space::new().width(6).height(6)).style(|_| {
+                                    container::Style {
+                                        background: Some(Background::Color(Color::from_rgb(
+                                            0.35, 0.85, 0.52,
+                                        ))),
+                                        border: Border {
+                                            radius: 3.0.into(),
+                                            ..Default::default()
+                                        },
+                                        ..Default::default()
+                                    }
+                                }),
+                                text(s.service_active_badge)
+                                    .size(12)
+                                    .color(Color::from_rgb(0.78, 0.86, 0.80)),
+                            ]
+                            .spacing(6)
+                            .align_y(Alignment::Center),
+                        )
+                        .padding([6, 10])
+                        .style(|_| container::Style {
+                            background: Some(Background::Color(Color::from_rgb(0.13, 0.16, 0.18))),
+                            border: Border {
+                                color: Color::from_rgb(0.22, 0.34, 0.28),
+                                width: 1.0,
+                                radius: 6.0.into(),
+                            },
+                            ..Default::default()
+                        }),
+                        icon_tooltip(
+                            button(icons::render(
+                                icons::ICON_TRASH,
+                                14.0,
+                                Color::from_rgb(0.72, 0.76, 0.84),
+                            ))
+                            .padding([6, 8])
+                            .style(subtle_danger_button)
+                            .on_press_maybe(if self.is_service_busy || self.is_connected {
+                                None
+                            } else {
+                                Some(Message::UninstallService)
+                            }),
+                            s.btn_uninstall_service,
+                        ),
+                    ]
+                    .spacing(6)
+                    .align_y(Alignment::Center),
+                )
+            } else {
+                Element::from(Space::new().width(0))
+            },
         ]
         .spacing(18)
         .align_y(Alignment::End)
@@ -2473,6 +2832,157 @@ impl App {
         let mut root_col = column![top_card].spacing(14).width(Length::Fill);
         if needs_admin_for_tun {
             root_col = root_col.push(admin_banner);
+        }
+        if self.data.settings.routing_mode == RoutingMode::AllowDomains {
+            let stats_text = if self.is_syncing_allow_domains {
+                text(s.allow_domains_syncing)
+                    .size(12)
+                    .color(Color::from_rgb(0.60, 0.72, 0.98))
+            } else if self.allow_domains_stats.domain_count == 0
+                && self.allow_domains_stats.ip_count == 0
+            {
+                text(s.allow_domains_empty)
+                    .size(12)
+                    .color(Color::from_rgb(0.95, 0.72, 0.28))
+            } else {
+                text(format!(
+                    "{} dom • {} IP",
+                    self.allow_domains_stats.domain_count, self.allow_domains_stats.ip_count
+                ))
+                .size(12)
+                .color(Color::from_rgb(0.55, 0.78, 0.62))
+            };
+
+            let mut chips = row![].spacing(8);
+            for preset in ALLOW_DOMAINS_PRESETS {
+                let selected = self
+                    .data
+                    .settings
+                    .allow_domains_lists
+                    .iter()
+                    .any(|p| p == preset.path);
+                let label = match lang {
+                    Language::Russian => preset.label_ru,
+                    Language::English => preset.label_en,
+                };
+                let chip_btn = button(text(label).size(12).color(if selected {
+                    Color::WHITE
+                } else {
+                    Color::from_rgb(0.70, 0.74, 0.82)
+                }))
+                .padding([5, 10])
+                .style(move |_, _| button::Style {
+                    background: Some(Background::Color(if selected {
+                        Color::from_rgb(0.20, 0.30, 0.52)
+                    } else {
+                        Color::from_rgb(0.16, 0.18, 0.23)
+                    })),
+                    border: Border {
+                        color: if selected {
+                            Color::from_rgb(0.38, 0.54, 0.92)
+                        } else {
+                            Color::from_rgb(0.25, 0.28, 0.35)
+                        },
+                        width: 1.0,
+                        radius: 6.0.into(),
+                    },
+                    text_color: Color::WHITE,
+                    ..Default::default()
+                })
+                .on_press(Message::ToggleAllowDomainsList(preset.path.to_string()));
+                chips = chips.push(chip_btn);
+            }
+
+            let custom_input_row = row![
+                text_input(s.custom_list_placeholder, &self.custom_rule_input)
+                    .on_input(Message::CustomRuleInputChanged)
+                    .on_submit(Message::AddCustomRule)
+                    .padding([6, 10])
+                    .size(12)
+                    .width(Length::Fill),
+                icon_tooltip(
+                    button(icons::render(icons::ICON_PLUS, 15.0, Color::WHITE))
+                        .padding([6, 10])
+                        .style(button::primary)
+                        .on_press(Message::AddCustomRule),
+                    s.btn_add_rule,
+                ),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center);
+
+            let mut card_col = column![
+                row![
+                    text(s.label_allow_domains_lists)
+                        .size(13)
+                        .color(Color::from_rgb(0.86, 0.89, 0.95)),
+                    Space::new().width(Length::Fill),
+                    stats_text,
+                    icon_tooltip(
+                        button(icons::render(
+                            icons::ICON_REFRESH,
+                            15.0,
+                            Color::from_rgb(0.82, 0.86, 0.94),
+                        ))
+                        .padding([6, 8])
+                        .style(dark_surface_button)
+                        .on_press_maybe(if self.is_syncing_allow_domains {
+                            None
+                        } else {
+                            Some(Message::SyncAllowDomainsLists)
+                        }),
+                        s.btn_sync_allow_domains,
+                    ),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center),
+                chips.wrap(),
+                custom_input_row,
+            ]
+            .spacing(10);
+
+            if !self.data.settings.custom_allow_domains.is_empty() {
+                let mut custom_chips = row![].spacing(6);
+                for entry in &self.data.settings.custom_allow_domains {
+                    let chip = button(
+                        row![
+                            text(entry).size(11).color(Color::from_rgb(0.88, 0.92, 0.98)),
+                            text("×").size(12).color(Color::from_rgb(0.65, 0.70, 0.78)),
+                        ]
+                        .spacing(6)
+                        .align_y(Alignment::Center),
+                    )
+                    .padding([4, 9])
+                    .style(|_, _| button::Style {
+                        background: Some(Background::Color(Color::from_rgb(0.16, 0.22, 0.28))),
+                        border: Border {
+                            color: Color::from_rgb(0.28, 0.42, 0.56),
+                            width: 1.0,
+                            radius: 6.0.into(),
+                        },
+                        text_color: Color::WHITE,
+                        ..Default::default()
+                    })
+                    .on_press(Message::RemoveCustomRule(entry.clone()));
+                    custom_chips = custom_chips.push(chip);
+                }
+                card_col = card_col.push(custom_chips.wrap());
+            }
+
+            let allow_domains_card = container(card_col)
+            .padding([14, 18])
+            .width(Length::Fill)
+            .style(|_| container::Style {
+                background: Some(Background::Color(Color::from_rgb(0.12, 0.14, 0.18))),
+                border: Border {
+                    color: Color::from_rgb(0.22, 0.26, 0.34),
+                    width: 1.0,
+                    radius: 8.0.into(),
+                },
+                ..Default::default()
+            });
+
+            root_col = root_col.push(allow_domains_card);
         }
         root_col = root_col.push(self.view_profiles_section());
 

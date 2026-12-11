@@ -1,5 +1,7 @@
 pub mod models;
 pub mod parser;
+pub mod routing_lists;
+pub mod service_client;
 pub mod storage;
 pub mod sysproxy;
 pub mod tun;

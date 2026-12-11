@@ -3,10 +3,11 @@ resolver = "2"
 members = [
     "crates/rsxray-core",
     "crates/rsxray-ui",
+    "crates/rsxray-service",
 ]
 
 [workspace.package]
-version = "0.3.1"
+version = "0.4.0"
 edition = "2024"
 
 [workspace.dependencies]

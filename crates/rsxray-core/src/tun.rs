@@ -25,6 +25,7 @@ pub struct TunManager {
     child: Option<Child>,
     bypass_ips: Vec<String>,
     orig_gw: Option<String>,
+    prev_disable_smhnr: Option<Option<u32>>,
 }
 
 impl TunManager {
@@ -34,6 +35,7 @@ impl TunManager {
             child: None,
             bypass_ips: Vec::new(),
             orig_gw: None,
+            prev_disable_smhnr: None,
         }
     }
 
@@ -284,6 +286,11 @@ impl TunManager {
                 return Err(e);
             }
 
+            // Disable Smart Multi-Homed Name Resolution so Windows does not leak DNS
+            // queries to physical adapters in parallel with RsXrayTun.
+            self.prev_disable_smhnr = enable_dns_leak_protection();
+            let _ = run_cmd("ipconfig", &["/flushdns"]).await;
+
             let _ = log_tx.send(format!("[TUN] Adapter {TUN_IFACE_NAME} active."));
             Ok(())
         }
@@ -321,6 +328,10 @@ impl TunManager {
             for ip in self.bypass_ips.drain(..) {
                 let _ = run_cmd("route", &["delete", &ip]).await;
             }
+            if let Some(prev) = self.prev_disable_smhnr.take() {
+                restore_dns_leak_protection(prev);
+                let _ = run_cmd("ipconfig", &["/flushdns"]).await;
+            }
         }
     }
 }
@@ -340,6 +351,9 @@ impl Drop for TunManager {
                     .stderr(Stdio::null())
                     .creation_flags(CREATE_NO_WINDOW)
                     .status();
+            }
+            if let Some(prev) = self.prev_disable_smhnr.take() {
+                restore_dns_leak_protection(prev);
             }
         }
     }
@@ -656,6 +670,38 @@ async fn get_default_ipv4_route() -> Result<String> {
         .context("No active default IPv4 gateway found")
 }
 
+/// Detects the Windows interface alias (e.g. `"Ethernet"` or `"Беспроводная сеть"`)
+/// for the active default IPv4 route, excluding `RsXrayTun`.
+/// Used to bind Xray's `direct` outbound (`sockopt.interface`) so direct traffic
+/// never loops back into the TUN adapter.
+#[cfg(windows)]
+pub async fn detect_default_interface_name() -> Option<String> {
+    let output = Command::new("powershell")
+        .args([
+            "-NoProfile",
+            "-Command",
+            "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
+             Get-NetRoute -DestinationPrefix '0.0.0.0/0' | \
+             Where-Object { $_.InterfaceAlias -ne 'RsXrayTun' } | \
+             Sort-Object RouteMetric | \
+             Select-Object -First 1 -ExpandProperty InterfaceAlias",
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .await
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let name = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if name.is_empty() { None } else { Some(name) }
+}
+
+#[cfg(not(windows))]
+pub async fn detect_default_interface_name() -> Option<String> {
+    None
+}
+
 #[cfg(windows)]
 async fn configure_windows_tun_interface() -> Result<()> {
     // Poll every 50ms (up to 4s) for RsXrayTun adapter to be registered
@@ -755,8 +801,63 @@ async fn configure_windows_tun_interface() -> Result<()> {
         .await
     };
 
-    tokio::try_join!(dns_fut, route1_fut, route2_fut)?;
+    let iface_metric_fut = async {
+        run_cmd(
+            "netsh",
+            &[
+                "interface",
+                "ipv4",
+                "set",
+                "interface",
+                &format!("name={TUN_IFACE_NAME}"),
+                "metric=1",
+            ],
+        )
+        .await
+    };
+
+    tokio::try_join!(dns_fut, iface_metric_fut, route1_fut, route2_fut)?;
     Ok(())
+}
+
+#[cfg(windows)]
+const DNS_CLIENT_POLICY_PATH: &str = r"SOFTWARE\Policies\Microsoft\Windows NT\DNSClient";
+#[cfg(windows)]
+const SMHNR_VALUE_NAME: &str = "DisableSmartNameResolution";
+
+/// Disables Windows Smart Multi-Homed Name Resolution (SMHNR) so DNS queries are sent
+/// only through the lowest-metric interface (`RsXrayTun`). Returns `Some(previous_value)`
+/// if the registry update succeeded.
+#[cfg(windows)]
+fn enable_dns_leak_protection() -> Option<Option<u32>> {
+    use winreg::RegKey;
+    use winreg::enums::*;
+
+    let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
+    let (key, _) = hklm.create_subkey(DNS_CLIENT_POLICY_PATH).ok()?;
+    let prev: Option<u32> = key.get_value(SMHNR_VALUE_NAME).ok();
+    key.set_value(SMHNR_VALUE_NAME, &1u32).ok()?;
+    Some(prev)
+}
+
+/// Restores `DisableSmartNameResolution` to its previous state when TUN stops.
+#[cfg(windows)]
+fn restore_dns_leak_protection(prev: Option<u32>) {
+    use winreg::RegKey;
+    use winreg::enums::*;
+
+    let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
+    let Ok(key) = hklm.open_subkey_with_flags(DNS_CLIENT_POLICY_PATH, KEY_SET_VALUE) else {
+        return;
+    };
+    match prev {
+        Some(val) => {
+            let _ = key.set_value(SMHNR_VALUE_NAME, &val);
+        }
+        None => {
+            let _ = key.delete_value(SMHNR_VALUE_NAME);
+        }
+    }
 }
 
 #[cfg(windows)]

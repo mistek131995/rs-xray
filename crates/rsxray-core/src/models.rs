@@ -157,6 +157,7 @@ pub enum RoutingMode {
     #[default]
     GlobalProxy,
     BypassLanAndRu,
+    AllowDomains,
 }
 
 impl std::fmt::Display for RoutingMode {
@@ -164,6 +165,7 @@ impl std::fmt::Display for RoutingMode {
         match self {
             RoutingMode::GlobalProxy => write!(f, "Global Proxy"),
             RoutingMode::BypassLanAndRu => write!(f, "Bypass LAN & RU"),
+            RoutingMode::AllowDomains => write!(f, "Allow-Domains (Split)"),
         }
     }
 }
@@ -214,6 +216,10 @@ pub struct AppSettings {
     pub enable_tun: bool,
     #[serde(default = "default_ping_interval")]
     pub ping_interval_secs: u64,
+    #[serde(default = "crate::routing_lists::default_allow_domains_lists")]
+    pub allow_domains_lists: Vec<String>,
+    #[serde(default)]
+    pub custom_allow_domains: Vec<String>,
 }
 
 fn default_api_port() -> u16 {
@@ -238,6 +244,8 @@ impl Default for AppSettings {
             enable_system_proxy: true,
             enable_tun: false,
             ping_interval_secs: 30,
+            allow_domains_lists: crate::routing_lists::default_allow_domains_lists(),
+            custom_allow_domains: Vec::new(),
         }
     }
 }

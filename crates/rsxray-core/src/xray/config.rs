@@ -1,11 +1,21 @@
 use serde_json::{Value, json};
 
 use crate::models::{AppSettings, Protocol, ProxyNode, RoutingMode, Security, Transport};
+use crate::routing_lists::AllowDomainsRules;
 
 /// Generates an Xray-core JSON configuration for the given node and settings.
 pub fn generate_xray_config(node: &ProxyNode, settings: &AppSettings) -> Value {
+    generate_xray_config_with_lists(node, settings, None)
+}
+
+/// Generates an Xray-core JSON configuration with optional `allow-domains` rules.
+pub fn generate_xray_config_with_lists(
+    node: &ProxyNode,
+    settings: &AppSettings,
+    allow_domains: Option<&AllowDomainsRules>,
+) -> Value {
     let outbound = build_proxy_outbound(node);
-    let routing = build_routing(settings.routing_mode);
+    let routing = build_routing(settings.routing_mode, allow_domains);
 
     json!({
         "log": {
@@ -41,7 +51,7 @@ pub fn generate_xray_config(node: &ProxyNode, settings: &AppSettings) -> Value {
                 "sniffing": {
                     "enabled": true,
                     "destOverride": ["http", "tls", "quic"],
-                    "routeOnly": true
+                    "routeOnly": false
                 },
                 "settings": {
                     "auth": "noauth",
@@ -56,7 +66,7 @@ pub fn generate_xray_config(node: &ProxyNode, settings: &AppSettings) -> Value {
                 "sniffing": {
                     "enabled": true,
                     "destOverride": ["http", "tls", "quic"],
-                    "routeOnly": true
+                    "routeOnly": false
                 }
             }
         ],
@@ -271,7 +281,7 @@ fn build_stream_settings(node: &ProxyNode) -> Value {
     Value::Object(stream)
 }
 
-fn build_routing(mode: RoutingMode) -> Value {
+fn build_routing(mode: RoutingMode, allow_domains: Option<&AllowDomainsRules>) -> Value {
     let mut rules = vec![
         json!({
             "type": "field",
@@ -280,31 +290,58 @@ fn build_routing(mode: RoutingMode) -> Value {
         }),
         json!({
             "type": "field",
-            "ip": ["198.18.0.0/15"],
-            "outboundTag": "block"
-        }),
-        json!({
-            "type": "field",
             "ip": ["geoip:private"],
             "outboundTag": "direct"
         }),
     ];
 
-    if mode == RoutingMode::BypassLanAndRu {
-        rules.push(json!({
-            "type": "field",
-            "domain": ["geosite:category-ru", "regexp:\\.ru$"],
-            "outboundTag": "direct"
-        }));
-        rules.push(json!({
-            "type": "field",
-            "ip": ["geoip:ru"],
-            "outboundTag": "direct"
-        }));
+    match mode {
+        RoutingMode::GlobalProxy => {}
+        RoutingMode::BypassLanAndRu => {
+            rules.push(json!({
+                "type": "field",
+                "domain": ["geosite:category-ru", "regexp:\\.ru$"],
+                "outboundTag": "direct"
+            }));
+            rules.push(json!({
+                "type": "field",
+                "ip": ["geoip:ru"],
+                "outboundTag": "direct"
+            }));
+        }
+        RoutingMode::AllowDomains => {
+            if let Some(lists) = allow_domains {
+                if !lists.domains.is_empty() {
+                    rules.push(json!({
+                        "type": "field",
+                        "domain": lists.domains,
+                        "outboundTag": "proxy"
+                    }));
+                }
+                if !lists.ips.is_empty() {
+                    rules.push(json!({
+                        "type": "field",
+                        "ip": lists.ips,
+                        "outboundTag": "proxy"
+                    }));
+                }
+            }
+            rules.push(json!({
+                "type": "field",
+                "network": "tcp,udp",
+                "outboundTag": "direct"
+            }));
+        }
     }
 
+    let domain_strategy = if mode == RoutingMode::AllowDomains {
+        "IPIfNonMatch"
+    } else {
+        "AsIs"
+    };
+
     json!({
-        "domainStrategy": "AsIs",
+        "domainStrategy": domain_strategy,
         "rules": rules
     })
 }
