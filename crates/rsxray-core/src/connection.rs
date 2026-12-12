@@ -4,12 +4,12 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::{
     fs::File,
-    io::{self, BufRead, Write},
+    io::{self, Write},
     path::{Path, PathBuf},
     process::Stdio,
 };
 use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader},
     process::{Child, Command},
     sync::mpsc::{self, UnboundedSender},
 };
@@ -50,6 +50,17 @@ fn session_lock(dir: &Path) -> Result<File> {
 }
 
 impl ConnectionManager {
+    /// Reap a finished worker without blocking the UI or starting another process.
+    pub fn worker_exited(&mut self) -> Result<bool> {
+        if let Some(worker) = &mut self.worker {
+            if worker.try_wait()?.is_none() {
+                return Ok(false);
+            }
+            self.worker = None;
+        }
+        Ok(true)
+    }
+
     /// Fallback if both processes stopped, e.g. a power loss.
     pub fn recover(dir: &Path) -> Result<()> {
         let _lock = session_lock(dir)?;
@@ -245,15 +256,22 @@ impl Session {
             self.stop().await?;
         }
         self.xray
-            .start(Path::new(&core.binary_path), &config, logs.clone())
+            .start(
+                Path::new(&core.binary_path),
+                &config,
+                settings.socks_port,
+                settings.http_port,
+                logs.clone(),
+            )
             .await?;
         if !keep_tun {
             self.owner = Owner::LocalOnly;
         }
         if !keep_tun && settings.connection_mode == ConnectionMode::Tun {
-            self.tun
-                .ensure_installed(Some(settings.http_port), &logs)
-                .await?;
+            tokio::select! {
+                error = self.xray.wait_for_exit() => return Err(error),
+                result = self.tun.ensure_installed(Some(settings.http_port), &logs) => result?,
+            }
         }
         self.owner = next;
         match next {
@@ -275,6 +293,9 @@ impl Session {
                 }
             }
             Owner::Idle => unreachable!(),
+        }
+        if !self.xray.is_running() {
+            bail!("Xray exited while configuring the network");
         }
         Ok(())
     }
@@ -323,24 +344,33 @@ pub fn run_worker() -> Result<()> {
             let _ = writeln!(std::io::stderr(), "{line}");
         }
     });
-    runtime.block_on(serve(
+    let result = runtime.block_on(serve(
         &mut session,
-        io::stdin().lock(),
+        BufReader::new(tokio::io::stdin()),
         io::stdout().lock(),
         logs,
-    ))
+    ));
+    // Tokio's blocking stdin read may still be waiting for the UI on child exit.
+    // The session has already released its resources. Do not wait for another command.
+    runtime.shutdown_background();
+    result
 }
 
 async fn serve(
     session: &mut Session,
-    input: impl BufRead,
+    input: impl AsyncBufRead + Unpin,
     mut output: impl Write,
     logs: UnboundedSender<String>,
 ) -> Result<()> {
     let result = async {
-        // Read on the runtime's caller thread. Worker threads drive child I/O.
-        for line in input.lines() {
-            let request = serde_json::from_str::<Option<Start>>(&line?)?;
+        let mut lines = input.lines();
+        loop {
+            let line = tokio::select! {
+                error = session.xray.wait_for_exit() => return Err(error),
+                line = lines.next_line() => line?,
+            };
+            let Some(line) = line else { break };
+            let request = serde_json::from_str::<Option<Start>>(&line)?;
             let response = match request {
                 Some(start) => session.start(start, logs.clone()).await,
                 None => session.stop().await,
@@ -460,6 +490,24 @@ mod tests {
         let mut mgr = ConnectionManager::default();
         mgr.disconnect().await.unwrap();
         mgr.disconnect().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn child_exit_releases_session_while_ui_pipe_is_still_open() {
+        let mut session = Session::new(Path::new("."));
+        session.xray = CoreManager::with_short_lived_child();
+        session.owner = Owner::LocalOnly;
+        let (tx, _) = mpsc::unbounded_channel();
+        let (_ui, input) = tokio::io::duplex(64);
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            serve(&mut session, BufReader::new(input), io::sink(), tx),
+        )
+        .await
+        .expect("worker waited for a UI command after child exit");
+        assert!(result.unwrap_err().to_string().contains("Xray exited"));
+        assert_eq!(session.owner, Owner::Idle);
+        assert!(!session.xray.is_running());
     }
 
     #[tokio::test]

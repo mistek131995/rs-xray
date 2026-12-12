@@ -563,6 +563,9 @@ impl App {
                 )
             }
             Message::UrlTestResult(ms) => {
+                if !self.is_connected || self.is_busy {
+                    return Task::none();
+                }
                 let s = i18n::tr(self.data.settings.language);
                 self.url_latency_ms = ms;
                 match ms {
@@ -1089,8 +1092,22 @@ impl App {
                 Task::none()
             }
             Message::TelemetryTick => {
-                if !self.is_connected {
+                if !self.is_connected || self.is_busy {
                     return Task::none();
+                }
+                let status = match self.connection.try_lock() {
+                    Ok(mut manager) => manager.worker_exited(),
+                    Err(_) => return Task::none(),
+                };
+                match status {
+                    Ok(true) => {
+                        let s = i18n::tr(self.data.settings.language);
+                        return self.update(Message::DisconnectFinished(Err(
+                            s.status_xray_exited.to_string(),
+                        )));
+                    }
+                    Err(err) => self.push_log(format!("[RsXray] {err:#}")),
+                    Ok(false) => {}
                 }
                 let secs = self.connected_at.map(|t| t.elapsed().as_secs()).unwrap_or(0);
                 if secs % 2 == 0 {
@@ -1110,6 +1127,9 @@ impl App {
                 Task::none()
             }
             Message::StatsResult(Some((up, down))) => {
+                if !self.is_connected || self.is_busy {
+                    return Task::none();
+                }
                 let d_up = up.saturating_sub(self.last_stats.0) / 2;
                 let d_down = down.saturating_sub(self.last_stats.1) / 2;
                 self.last_stats = (up, down);

@@ -1,4 +1,5 @@
 use std::io::{Cursor, Read};
+use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant};
@@ -153,11 +154,13 @@ impl CoreManager {
         Ok(())
     }
 
-    /// Starts the specified Xray binary with the given JSON configuration.
+    /// Start Xray and wait for both local listeners before publishing the session.
     pub async fn start(
         &mut self,
         binary_path: &Path,
         config_json: &serde_json::Value,
+        socks_port: u16,
+        http_port: u16,
         log_tx: UnboundedSender<String>,
     ) -> Result<()> {
         self.stop().await;
@@ -165,6 +168,7 @@ impl CoreManager {
         if !binary_path.exists() {
             bail!("Xray binary not found at {}", binary_path.display());
         }
+        check_proxy_ports(socks_port, http_port)?;
 
         std::fs::create_dir_all(&self.runtime_dir)?;
         let config_path = self.runtime_dir.join("active_config.json");
@@ -208,7 +212,30 @@ impl CoreManager {
         }
 
         self.child = Some(child);
-        Ok(())
+        self.wait_ready(socks_port, http_port).await
+    }
+
+    async fn wait_ready(&mut self, socks_port: u16, http_port: u16) -> Result<()> {
+        let result = tokio::select! {
+            biased;
+            error = self.wait_for_exit() => Err(error),
+            ready = wait_for_listeners(socks_port, http_port, Duration::from_secs(10)) => ready,
+        };
+        if result.is_err() {
+            self.stop().await;
+        }
+        result
+    }
+
+    /// No exit event is expected between sessions or after an intentional stop.
+    pub(crate) async fn wait_for_exit(&mut self) -> anyhow::Error {
+        let Some(child) = self.child.as_mut() else {
+            return std::future::pending().await;
+        };
+        match child.wait().await {
+            Ok(status) => anyhow::anyhow!("Xray exited unexpectedly ({status})"),
+            Err(err) => anyhow::Error::from(err).context("Cannot monitor Xray"),
+        }
     }
 
     /// Stops the running Xray process if active.
@@ -226,6 +253,47 @@ impl CoreManager {
             false
         }
     }
+}
+
+fn check_proxy_ports(socks: u16, http: u16) -> Result<()> {
+    if socks == 0 || http == 0 || socks == http {
+        bail!("SOCKS5 and HTTP require distinct, nonzero ports");
+    }
+    // Don't mistake a listener that predates this child for Xray.
+    for (name, port) in [("SOCKS5", socks), ("HTTP", http)] {
+        std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port))
+            .with_context(|| format!("{name} port 127.0.0.1:{port} is unavailable"))?;
+    }
+    Ok(())
+}
+
+async fn wait_for_listeners(socks: u16, http: u16, limit: Duration) -> Result<()> {
+    async fn probe(port: u16, is_socks: bool) -> std::io::Result<()> {
+        let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await?;
+        if is_socks {
+            stream.write_all(&[5, 1, 0]).await?;
+            let mut reply = [0; 2];
+            stream.read_exact(&mut reply).await?;
+            if reply != [5, 0] {
+                return Err(std::io::ErrorKind::InvalidData.into());
+            }
+        }
+        Ok(())
+    }
+    tokio::time::timeout(limit, async {
+        loop {
+            let attempt = async { tokio::try_join!(probe(socks, true), probe(http, false)) };
+            if matches!(
+                tokio::time::timeout(Duration::from_millis(200), attempt).await,
+                Ok(Ok(_))
+            ) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    })
+    .await
+    .with_context(|| format!("Xray startup timed out (SOCKS5 {socks}, HTTP {http})"))
 }
 
 impl Drop for CoreManager {
@@ -411,4 +479,110 @@ fn extract_xray_zip(zip_bytes: &[u8], dest_dir: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::TcpListener;
+
+    impl CoreManager {
+        pub(crate) fn with_short_lived_child() -> Self {
+            // The Rust test executable lists tests and exits without running any of them.
+            let mut cmd = Command::new(std::env::current_exe().unwrap());
+            cmd.arg("--list").stdin(Stdio::null()).stdout(Stdio::null());
+            #[cfg(windows)]
+            cmd.creation_flags(CREATE_NO_WINDOW);
+            let mut manager = Self::new(Path::new("."));
+            manager.child = Some(cmd.spawn().unwrap());
+            manager
+        }
+    }
+
+    #[test]
+    fn occupied_or_duplicate_ports_are_not_readiness() {
+        let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        assert!(check_proxy_ports(port, 1).is_err());
+        assert!(check_proxy_ports(port, port).is_err());
+        assert!(check_proxy_ports(0, port).is_err());
+    }
+
+    #[tokio::test]
+    async fn requires_both_listeners_and_a_socks_greeting() {
+        let socks = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let http = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let ports = (
+            socks.local_addr().unwrap().port(),
+            http.local_addr().unwrap().port(),
+        );
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = socks.accept().await.unwrap();
+            let mut greeting = [0; 3];
+            stream.read_exact(&mut greeting).await.unwrap();
+            assert_eq!(greeting, [5, 1, 0]);
+            stream.write_all(&[5, 0]).await.unwrap();
+            http.accept().await.unwrap();
+        });
+        wait_for_listeners(ports.0, ports.1, Duration::from_secs(3))
+            .await
+            .unwrap();
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn early_exit_fails_before_the_startup_deadline() {
+        let mut manager = CoreManager::with_short_lived_child();
+        let socks = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let http = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            manager.wait_ready(
+                socks.local_addr().unwrap().port(),
+                http.local_addr().unwrap().port(),
+            ),
+        )
+        .await
+        .unwrap();
+        assert!(result.unwrap_err().to_string().contains("Xray exited"));
+        assert!(manager.child.is_none());
+    }
+
+    #[tokio::test]
+    async fn socks_without_http_is_not_ready() {
+        let socks = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let port = socks.local_addr().unwrap().port();
+        let http = tokio::net::TcpSocket::new_v4().unwrap();
+        // Reserve a port but deliberately never start listening there.
+        http.bind((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
+        let server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = socks.accept().await {
+                let mut greeting = [0; 3];
+                if stream.read_exact(&mut greeting).await.is_ok() {
+                    let _ = stream.write_all(&[5, 0]).await;
+                }
+            }
+        });
+        let result = wait_for_listeners(
+            port,
+            http.local_addr().unwrap().port(),
+            Duration::from_millis(250),
+        )
+        .await;
+        server.abort();
+        assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn silent_socks_listener_times_out() {
+        let socks = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let http = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let result = wait_for_listeners(
+            socks.local_addr().unwrap().port(),
+            http.local_addr().unwrap().port(),
+            Duration::from_millis(80),
+        )
+        .await;
+        assert!(result.is_err());
+    }
 }
