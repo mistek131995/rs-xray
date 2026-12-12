@@ -76,7 +76,6 @@ pub enum VpsMessage {
         Result<
             (
                 VpsStatus,
-                HashMap<String, (u64, u64)>,
                 Option<Vec<ServerInbound>>,
                 Option<String>,
             ),

@@ -118,6 +118,9 @@ pub struct ServerClient {
     pub up_bytes: u64,
     #[serde(default)]
     pub down_bytes: u64,
+    /// Last Xray service invocation and absolute uplink/downlink counters.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub traffic_sample: Option<(String, u64, u64)>,
 }
 
 fn default_true() -> bool {

@@ -38,7 +38,7 @@ use rsxray_core::vps::manager::{
     update_inbound_on_server, upgrade_xray_on_server,
 };
 use rsxray_core::vps::models::ServerClient;
-use rsxray_core::vps::server_config::{client_xray_email, to_proxy_node};
+use rsxray_core::vps::server_config::to_proxy_node;
 use rsxray_core::vps::ssh::invalidate_pooled_session;
 use rsxray_core::xray::manager::{
     CoreManager, measure_proxy_url_latency, measure_tcp_latency, query_traffic_stats,
@@ -1856,7 +1856,7 @@ impl App {
             VpsMessage::StatusFetched(srv_id, res) => {
                 self.vps_panel.clear_server_busy(srv_id);
                 match res {
-                    Ok((status, stats, maybe_inbounds, fp)) => {
+                    Ok((status, maybe_inbounds, fp)) => {
                         self.vps_panel.host_key_mismatch = None;
                         if let Some(srv) = self.data.vps_servers.iter_mut().find(|s| s.id == srv_id)
                         {
@@ -1869,17 +1869,6 @@ impl App {
                             srv.last_status = Some(status);
                             if let Some(remote_inbounds) = maybe_inbounds {
                                 srv.inbounds = remote_inbounds;
-                            }
-                            for ib in &mut srv.inbounds {
-                                for cl in &mut ib.clients {
-                                    let unique_key = client_xray_email(cl);
-                                    if let Some((up, down)) =
-                                        stats.get(&unique_key).or_else(|| stats.get(&cl.name))
-                                    {
-                                        cl.up_bytes = cl.up_bytes.saturating_add(*up);
-                                        cl.down_bytes = cl.down_bytes.saturating_add(*down);
-                                    }
-                                }
                             }
                         }
                         let _ = self.storage.save(&self.data);
@@ -2027,6 +2016,7 @@ impl App {
                         expire_at,
                         up_bytes: 0,
                         down_bytes: 0,
+                        traffic_sample: None,
                     });
                 }
                 self.vps_panel.new_client_names.remove(&ib_id);

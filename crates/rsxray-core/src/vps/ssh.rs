@@ -258,6 +258,15 @@ impl SshSession {
         command: &str,
         timeout: Duration,
     ) -> Result<CommandOutput> {
+        self.exec_with_input(command, timeout, None).await
+    }
+
+    pub(super) async fn exec_with_input(
+        &self,
+        command: &str,
+        timeout: Duration,
+        input: Option<&[u8]>,
+    ) -> Result<CommandOutput> {
         let fut = async {
             let mut channel = self
                 .handle
@@ -269,10 +278,14 @@ impl SshSession {
                 .exec(true, command)
                 .await
                 .context("Failed to execute remote SSH command")?;
+            if let Some(bytes) = input {
+                channel.data(bytes).await?;
+                channel.eof().await?;
+            }
 
             let mut stdout = Vec::new();
             let mut stderr = Vec::new();
-            let mut exit_code = 0u32;
+            let mut exit_code = None;
 
             while let Some(msg) = channel.wait().await {
                 match msg {
@@ -283,14 +296,17 @@ impl SshSession {
                         }
                     }
                     ChannelMsg::ExitStatus { exit_status } => {
-                        exit_code = exit_status;
+                        exit_code = Some(exit_status);
                     }
                     _ => {}
                 }
             }
 
+            if input.is_some() && exit_code.is_none() {
+                return Err(anyhow!("SSH disconnected before confirming the write"));
+            }
             Ok::<CommandOutput, anyhow::Error>(CommandOutput {
-                exit_code,
+                exit_code: exit_code.unwrap_or_default(),
                 stdout: String::from_utf8_lossy(&stdout).to_string(),
                 stderr: String::from_utf8_lossy(&stderr).to_string(),
             })

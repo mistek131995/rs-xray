@@ -515,6 +515,7 @@ mod tests {
             expire_at: None,
             up_bytes: 0,
             down_bytes: 0,
+            traffic_sample: None,
         };
         let inbound = ServerInbound {
             id: Uuid::new_v4(),
@@ -570,6 +571,7 @@ mod tests {
             expire_at: None,
             up_bytes: 0,
             down_bytes: 0,
+            traffic_sample: None,
         };
         let trojan_ib = ServerInbound {
             id: Uuid::new_v4(),
@@ -726,6 +728,7 @@ mod tests {
                 expire_at: None,
                 up_bytes: 0,
                 down_bytes: 0,
+                traffic_sample: None,
             };
             let inbound = ServerInbound {
                 id: Uuid::new_v4(),
@@ -770,6 +773,7 @@ mod tests {
             expire_at: exp,
             up_bytes: 0,
             down_bytes: down,
+            traffic_sample: None,
         };
 
         let active = make_client("active", true, Some(10), 1024, Some(now + Duration::days(5)));

@@ -32,51 +32,154 @@ async fn pooled_session(server: &VpsServer) -> Result<Arc<SshSession>> {
     .await
 }
 
-fn apply_stats_to_inbounds(inbounds: &mut [ServerInbound], stats: &HashMap<String, (u64, u64)>) {
-    if stats.is_empty() {
-        return;
+type TrafficStats = HashMap<String, (Option<u64>, Option<u64>)>;
+
+fn apply_stats_to_inbounds(
+    inbounds: &mut [ServerInbound],
+    instance: &str,
+    stats: &TrafficStats,
+) -> bool {
+    let mut changed = false;
+    let mut names = HashMap::new();
+    for client in inbounds.iter().flat_map(|ib| &ib.clients) {
+        *names.entry(client.name.clone()).or_insert(0usize) += 1;
     }
-    for ib in inbounds {
-        for cl in &mut ib.clients {
-            let unique_key = client_xray_email(cl);
-            if let Some((up, down)) = stats.get(&unique_key).or_else(|| stats.get(&cl.name)) {
-                cl.up_bytes = cl.up_bytes.saturating_add(*up);
-                cl.down_bytes = cl.down_bytes.saturating_add(*down);
-            }
+    for client in inbounds.iter_mut().flat_map(|ib| &mut ib.clients) {
+        let Some(&(up, down)) = stats
+            .get(&client_xray_email(client))
+            .or_else(|| stats.get(&client.name).filter(|_| names[&client.name] == 1))
+        else {
+            continue;
+        };
+        let (previous_up, previous_down) = match &client.traffic_sample {
+            Some((id, u, d)) if id == instance => (*u, *d),
+            _ => (0, 0),
+        };
+        let up = up.unwrap_or(previous_up);
+        let down = down.unwrap_or(previous_down);
+        let sample = (instance.to_owned(), up, down);
+        if client.traffic_sample.as_ref() == Some(&sample) {
+            continue;
+        }
+        client.up_bytes = client
+            .up_bytes
+            .saturating_add(up.checked_sub(previous_up).unwrap_or(up));
+        client.down_bytes = client
+            .down_bytes
+            .saturating_add(down.checked_sub(previous_down).unwrap_or(down));
+        client.traffic_sample = Some(sample);
+        changed = true;
+    }
+    changed
+}
+
+fn merge_saved_stats(inbounds: &mut [ServerInbound], saved: &[ServerInbound]) {
+    let by_id: HashMap<_, _> = saved
+        .iter()
+        .flat_map(|ib| &ib.clients)
+        .map(|client| (client.id, client))
+        .collect();
+    for client in inbounds.iter_mut().flat_map(|ib| &mut ib.clients) {
+        if let Some(old) = by_id.get(&client.id) {
+            client.up_bytes = old.up_bytes;
+            client.down_bytes = old.down_bytes;
+            client.traffic_sample.clone_from(&old.traffic_sample);
         }
     }
 }
 
-/// Fetches OS, hardware, Xray status, traffic stats, remote meta inbounds, and TOFU fingerprint in one SSH session.
 pub async fn fetch_vps_status_and_stats(
     server: &VpsServer,
-) -> Result<(
-    VpsStatus,
-    HashMap<String, (u64, u64)>,
-    Option<Vec<ServerInbound>>,
-    Option<String>,
-)> {
+) -> Result<(VpsStatus, Option<Vec<ServerInbound>>, Option<String>)> {
     let ssh = pooled_session(server).await?;
-    let fp = ssh.host_key_fingerprint.clone();
-    let (status_res, stats_res, meta) = tokio::join!(
+    let sudo = server.username != "root";
+    let (status, metadata) = tokio::join!(
         query_status_on_session(&ssh),
-        query_stats_on_session(&ssh),
-        query_meta_on_session(&ssh),
+        query_meta_on_session(&ssh, sudo),
     );
-    let status = match status_res {
+    let status = match status {
         Ok(s) => s,
         Err(e) => {
             invalidate_pooled_session(&server.host, server.port, &server.username).await;
             return Err(e);
         }
     };
-    let stats = stats_res.unwrap_or_default();
-    Ok((status, stats, meta, fp))
+    let (revision, mut meta) = metadata?;
+    if status.xray_running {
+        if let Some(items) = &mut meta {
+            let (instance, stats) = query_stats_on_session(&ssh).await?;
+            if apply_stats_to_inbounds(items, &instance, &stats) {
+                save_meta(&ssh, sudo, &revision, items, false).await?;
+            }
+        }
+    }
+    Ok((status, meta, ssh.host_key_fingerprint.clone()))
 }
 
-async fn query_meta_on_session(ssh: &SshSession) -> Option<Vec<ServerInbound>> {
-    let raw = ssh.read_file(REMOTE_META_FILE).await.ok()?;
-    serde_json::from_str::<Vec<ServerInbound>>(&raw).ok()
+async fn query_meta_on_session(
+    ssh: &SshSession,
+    use_sudo: bool,
+) -> Result<(String, Option<Vec<ServerInbound>>)> {
+    let sudo = if use_sudo { "sudo -n " } else { "" };
+    let raw = ssh.exec_checked(&format!(
+        "if test -f {REMOTE_META_FILE}; then {sudo}sh -c 'cksum < {REMOTE_META_FILE} && cat {REMOTE_META_FILE}'; else echo missing; fi"
+    )).await?;
+    if raw.trim() == "missing" {
+        return Ok(("missing".into(), None));
+    }
+    let (revision, data) = raw
+        .split_once('\n')
+        .ok_or_else(|| anyhow!("Missing VPS metadata"))?;
+    anyhow::ensure!(
+        !revision.is_empty() && revision.bytes().all(|b| b.is_ascii_digit() || b == b' '),
+        "Invalid metadata checksum"
+    );
+    Ok((revision.to_owned(), Some(serde_json::from_str(data)?)))
+}
+
+// Only commit against the version we read. A concurrent panel can safely retry:
+// Xray counters are never reset, and the sample and totals are replaced together.
+async fn save_meta(
+    ssh: &SshSession,
+    use_sudo: bool,
+    revision: &str,
+    items: &[ServerInbound],
+    config: bool,
+) -> Result<()> {
+    let data = serde_json::to_vec_pretty(items)?;
+    let sudo = if use_sudo { "sudo -n " } else { "" };
+    let install = if config {
+        format!("mv {REMOTE_TEMP_CONFIG} {REMOTE_XRAY_CONFIG}")
+    } else {
+        String::new()
+    };
+    let script = format!(
+        r#"{sudo}sh -ec '
+umask 077
+file={REMOTE_META_FILE}
+tmp=$(mktemp "$file.XXXXXXXX")
+trap "rm -f \"$tmp\"" EXIT
+cat > "$tmp"
+test "$(wc -c < "$tmp")" -eq {size}
+mkdir "$file.lock" || {{ echo "VPS metadata busy, retry" >&2; exit 1; }}
+trap "rm -f \"$tmp\"; rmdir \"$file.lock\"" EXIT
+current=missing
+if test -f "$file"; then current=$(cksum < "$file"); fi
+test "$current" = "{revision}" || {{ echo "VPS metadata changed, refresh and retry" >&2; exit 1; }}
+{install}
+mv -f "$tmp" "$file"
+'"#,
+        size = data.len()
+    );
+    let out = ssh
+        .exec_with_input(&script, LONG_CMD_TIMEOUT, Some(&data))
+        .await?;
+    anyhow::ensure!(
+        out.exit_code == 0,
+        "Failed to save VPS metadata: {}",
+        out.stderr.trim()
+    );
+    Ok(())
 }
 
 /// Fetches OS, hardware, and Xray service status from a VPS over SSH.
@@ -153,44 +256,56 @@ echo "DISK=$(df -BG / 2>/dev/null | awk 'NR==2 {gsub("G","",$3); gsub("G","",$2)
     Ok(status)
 }
 
-async fn query_stats_on_session(ssh: &SshSession) -> Result<HashMap<String, (u64, u64)>> {
-    let out = ssh
-        .exec("xray api statsquery --server=127.0.0.1:10085 -pattern 'user>>>' -reset")
+async fn query_stats_on_session(ssh: &SshSession) -> Result<(String, TrafficStats)> {
+    let raw = ssh
+        .exec_checked(
+            r#"
+instance() { systemctl show xray -p InvocationID -p MainPID | tr '\n' ' '; }
+before=$(instance)
+case "$before" in *MainPID=0*|"") exit 0;; esac
+echo "$before"
+xray api statsquery --server=127.0.0.1:10085 -pattern 'user>>>' || exit 1
+test "$before" = "$(instance)" || { echo "Xray restarted during traffic query" >&2; exit 1; }
+"#,
+        )
         .await?;
-
-    if out.exit_code != 0 || out.stdout.trim().is_empty() {
-        return Ok(HashMap::new());
+    if raw.is_empty() {
+        return Ok((String::new(), HashMap::new()));
     }
-
-    Ok(parse_statsquery_json(&out.stdout))
+    let (instance, data) = raw
+        .split_once('\n')
+        .ok_or_else(|| anyhow!("Incomplete Xray statistics"))?;
+    Ok((instance.to_owned(), parse_statsquery_json(data)?))
 }
 
-fn parse_statsquery_json(raw: &str) -> HashMap<String, (u64, u64)> {
-    let mut map: HashMap<String, (u64, u64)> = HashMap::new();
-    if let Ok(json) = serde_json::from_str::<Value>(raw) {
-        if let Some(stats) = json.get("stat").and_then(|s| s.as_array()) {
-            for item in stats {
-                let name = item.get("name").and_then(|v| v.as_str()).unwrap_or_default();
-                let value = item
-                    .get("value")
-                    .and_then(|v| {
-                        v.as_u64()
-                            .or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok()))
-                    })
-                    .unwrap_or(0);
-                let parts: Vec<&str> = name.split(">>>").collect();
-                if parts.len() == 4 && parts[0] == "user" && parts[2] == "traffic" {
-                    let entry = map.entry(parts[1].to_string()).or_insert((0, 0));
-                    match parts[3] {
-                        "uplink" => entry.0 = value,
-                        "downlink" => entry.1 = value,
-                        _ => {}
-                    }
+fn parse_statsquery_json(raw: &str) -> Result<TrafficStats> {
+    let mut map: TrafficStats = HashMap::new();
+    let json = serde_json::from_str::<Value>(raw)?;
+    if let Some(stats) = json.get("stat").and_then(|s| s.as_array()) {
+        for item in stats {
+            let name = item
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default();
+            let value = item
+                .get("value")
+                .and_then(|v| {
+                    v.as_u64()
+                        .or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok()))
+                })
+                .unwrap_or(0);
+            let parts: Vec<&str> = name.split(">>>").collect();
+            if parts.len() == 4 && parts[0] == "user" && parts[2] == "traffic" {
+                let entry = map.entry(parts[1].to_string()).or_default();
+                match parts[3] {
+                    "uplink" => entry.0 = Some(value),
+                    "downlink" => entry.1 = Some(value),
+                    _ => {}
                 }
             }
         }
     }
-    map
+    Ok(map)
 }
 
 /// Builds a `ServerInbound` from an `InboundSpec`, generating REALITY keys on the remote VPS if needed.
@@ -225,6 +340,7 @@ async fn build_inbound_from_spec(ssh: &SshSession, spec: &InboundSpec) -> Result
         expire_at: None,
         up_bytes: 0,
         down_bytes: 0,
+        traffic_sample: None,
     };
 
     let domain_or_sni = if spec.sni_or_domain.trim().is_empty() {
@@ -329,27 +445,27 @@ async fn atomic_write_and_restart(
     inbounds: &mut [ServerInbound],
     use_sudo: bool,
 ) -> Result<()> {
-    if let Ok(stats) = query_stats_on_session(ssh).await {
-        apply_stats_to_inbounds(inbounds, &stats);
+    let (revision, meta) = query_meta_on_session(ssh, use_sudo).await?;
+    if let Some(mut saved) = meta {
+        let (instance, stats) = query_stats_on_session(ssh).await?;
+        apply_stats_to_inbounds(&mut saved, &instance, &stats);
+        merge_saved_stats(inbounds, &saved);
     }
-
     let sudo = if use_sudo { "sudo -n " } else { "" };
     let config_json = generate_server_xray_config(inbounds);
     let config_str = serde_json::to_string_pretty(&config_json)?;
-    let meta_str = serde_json::to_string_pretty(inbounds)?;
 
     ssh.write_file(REMOTE_TEMP_CONFIG, config_str.as_bytes(), false)
         .await?;
-    ssh.exec_checked(&format!("{sudo}xray run -test -config {REMOTE_TEMP_CONFIG}"))
-        .await?;
     ssh.exec_checked(&format!(
-        "{sudo}mkdir -p /usr/local/etc/xray && {sudo}mv {REMOTE_TEMP_CONFIG} {REMOTE_XRAY_CONFIG}"
+        "{sudo}xray run -test -config {REMOTE_TEMP_CONFIG}"
     ))
     .await?;
-    ssh.write_file(REMOTE_META_FILE, meta_str.as_bytes(), use_sudo)
-        .await?;
-    ssh.exec_checked(&format!("{sudo}systemctl enable xray && {sudo}systemctl restart xray"))
-        .await?;
+    save_meta(ssh, use_sudo, &revision, inbounds, true).await?;
+    ssh.exec_checked(&format!(
+        "{sudo}systemctl enable xray && {sudo}systemctl restart xray"
+    ))
+    .await?;
     Ok(())
 }
 
@@ -881,6 +997,57 @@ fn parse_x25519_output(output: &str) -> Result<(String, String)> {
 mod tests {
     use super::*;
 
+    fn legacy_inbounds() -> Vec<ServerInbound> {
+        serde_json::from_value(serde_json::json!([{
+            "id": Uuid::new_v4(), "tag": "test", "port": 443, "protocol": Protocol::Vless,
+            "clients": [{"id": Uuid::new_v4(), "name": "alice", "credential": "test", "up_bytes": 100}]
+        }])).unwrap()
+    }
+
+    #[test]
+    fn refresh_persists_totals_and_retries_are_idempotent() {
+        let mut saved = legacy_inbounds();
+        let key = client_xray_email(&saved[0].clients[0]);
+        let first = HashMap::from([(key.clone(), (Some(20), Some(4)))]);
+        assert!(apply_stats_to_inbounds(&mut saved, "first", &first));
+        let mut next: Vec<ServerInbound> =
+            serde_json::from_slice(&serde_json::to_vec(&saved).unwrap()).unwrap();
+        assert!(!apply_stats_to_inbounds(&mut next, "first", &first));
+        apply_stats_to_inbounds(
+            &mut next,
+            "first",
+            &HashMap::from([(key, (Some(25), Some(10)))]),
+        );
+        assert_eq!(next[0].clients[0].up_bytes, 125);
+        assert_eq!(next[0].clients[0].down_bytes, 10);
+        let partial = HashMap::from([("alice".into(), (Some(26), None))]);
+        apply_stats_to_inbounds(&mut next, "first", &partial);
+        let full = HashMap::from([("alice".into(), (Some(26), Some(11)))]);
+        apply_stats_to_inbounds(&mut next, "first", &full);
+        assert_eq!(next[0].clients[0].down_bytes, 11);
+    }
+
+    #[test]
+    fn new_process_counts_from_zero_and_stale_edits_keep_totals() {
+        let mut saved = legacy_inbounds();
+        let mut edits = saved.clone();
+        edits[0].clients[0].name = "renamed".into();
+        for (instance, up) in [("first", 20), ("second", 30), ("second", 5)] {
+            apply_stats_to_inbounds(
+                &mut saved,
+                instance,
+                &HashMap::from([("alice".into(), (Some(up), None))]),
+            );
+        }
+        merge_saved_stats(&mut edits, &saved);
+        assert_eq!(edits[0].clients[0].name, "renamed");
+        assert_eq!(edits[0].clients[0].up_bytes, 155);
+        assert_eq!(
+            edits[0].clients[0].traffic_sample,
+            saved[0].clients[0].traffic_sample
+        );
+    }
+
     #[test]
     fn parses_xray_statsquery_json() {
         let raw = r#"{
@@ -890,8 +1057,8 @@ mod tests {
                 { "name": "inbound>>>api>>>traffic>>>uplink", "value": 999 }
             ]
         }"#;
-        let parsed = parse_statsquery_json(raw);
-        assert_eq!(parsed.get("alice"), Some(&(12345, 67890)));
+        let parsed = parse_statsquery_json(raw).unwrap();
+        assert_eq!(parsed.get("alice"), Some(&(Some(12345), Some(67890))));
         assert_eq!(parsed.len(), 1);
     }
 
