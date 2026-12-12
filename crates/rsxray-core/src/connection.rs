@@ -7,6 +7,7 @@ use std::{
     io::{self, Write},
     path::{Path, PathBuf},
     process::Stdio,
+    sync::Arc,
 };
 use tokio::{
     io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader},
@@ -16,7 +17,7 @@ use tokio::{
 
 use crate::{
     models::{AppSettings, ConnectionMode, InstalledCore, ProxyNode, RoutingMode},
-    routing_lists::{append_custom_rules, load_cached_rules},
+    routing_lists::RoutingSnapshot,
     service_client::{ServiceRequest, ServiceResponse, send_request},
     storage::Storage,
     sysproxy,
@@ -32,11 +33,45 @@ struct Start {
     settings: AppSettings,
     version: String,
     use_service: bool,
+    routes: Option<Routes>,
+}
+
+// Send a large snapshot only once per revision and worker lifetime.
+#[derive(Serialize, Deserialize)]
+enum Routes {
+    Install(Arc<RoutingSnapshot>),
+    Reuse(uuid::Uuid),
+}
+
+fn resolve_routes(
+    settings: &AppSettings,
+    routes: Option<Routes>,
+    cached: &mut Option<Arc<RoutingSnapshot>>,
+) -> Result<()> {
+    if settings.routing_mode != RoutingMode::AllowDomains {
+        *cached = None;
+        return Ok(());
+    }
+    let snapshot = match routes {
+        Some(Routes::Install(snapshot)) => snapshot,
+        Some(Routes::Reuse(id)) => cached
+            .as_ref()
+            .filter(|s| s.id() == id)
+            .cloned()
+            .context("Routing revision missing in worker")?,
+        None => bail!("Routing rules are not ready"),
+    };
+    if !snapshot.matches(settings) {
+        bail!("Routing selection changed");
+    }
+    *cached = Some(snapshot);
+    Ok(())
 }
 
 #[derive(Default)]
 pub struct ConnectionManager {
     worker: Option<Child>,
+    sent_routes: Option<uuid::Uuid>,
 }
 
 fn session_lock(dir: &Path) -> Result<File> {
@@ -74,12 +109,27 @@ impl ConnectionManager {
         core: InstalledCore,
         use_service: bool,
         logs: UnboundedSender<String>,
+        snapshot: Option<Arc<RoutingSnapshot>>,
     ) -> Result<()> {
+        if settings.routing_mode == RoutingMode::AllowDomains
+            && !snapshot.as_ref().is_some_and(|s| s.matches(&settings))
+        {
+            bail!("Routing rules are not ready");
+        }
+        let revision = snapshot.as_ref().map(|s| s.id());
+        let routes = snapshot.map(|s| {
+            if self.worker.is_some() && self.sent_routes == Some(s.id()) {
+                Routes::Reuse(s.id())
+            } else {
+                Routes::Install(s)
+            }
+        });
         let request = Start {
             node,
             settings,
             version: core.version,
             use_service,
+            routes,
         };
         if self.worker.is_none() {
             let mut cmd = Command::new(std::env::current_exe()?);
@@ -99,12 +149,14 @@ impl ConnectionManager {
             });
             self.worker = Some(child);
         }
+        self.sent_routes = None;
         if let Err(error) = self.request(Some(request)).await {
             if let Err(cleanup) = self.disconnect().await {
                 return Err(error.context(format!("Session cleanup failed: {cleanup:#}")));
             }
             return Err(error);
         }
+        self.sent_routes = revision;
         Ok(())
     }
 
@@ -169,6 +221,7 @@ struct Session {
     owner: Owner,
     xray: CoreManager,
     tun: TunManager,
+    routes: Option<Arc<RoutingSnapshot>>,
 }
 
 impl Session {
@@ -178,6 +231,7 @@ impl Session {
             owner: Owner::Idle,
             xray: CoreManager::new(dir),
             tun: TunManager::new(dir),
+            routes: None,
         }
     }
 
@@ -207,6 +261,7 @@ impl Session {
             settings,
             version,
             use_service,
+            routes,
         } = request;
         let next = Owner::for_start(&settings, use_service);
         let core = self
@@ -215,12 +270,9 @@ impl Session {
             .into_iter()
             .find(|item| item.version == version)
             .context("Requested core is no longer installed")?;
-        let rules = (settings.routing_mode == RoutingMode::AllowDomains).then(|| {
-            let mut rules = load_cached_rules(&self.dir, &settings.allow_domains_lists);
-            append_custom_rules(&mut rules, &settings.custom_allow_domains);
-            rules
-        });
-        let mut config = generate_xray_config_with_lists(&node, &settings, rules.as_ref());
+        resolve_routes(&settings, routes, &mut self.routes)?;
+        let rules = self.routes.as_ref().map(|s| s.rules());
+        let mut config = generate_xray_config_with_lists(&node, &settings, rules);
         let ips = tun::resolve_ipv4(&node.server).await;
         if settings.connection_mode == ConnectionMode::Tun {
             if ips.is_empty() {
@@ -391,6 +443,40 @@ async fn serve(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn worker_requires_a_complete_matching_routing_revision() {
+        use crate::routing_lists::RoutingManager;
+        let mut settings = AppSettings {
+            routing_mode: RoutingMode::AllowDomains,
+            allow_domains_lists: Vec::new(),
+            custom_allow_domains: vec!["custom.example".into()],
+            ..Default::default()
+        };
+        let mut manager =
+            RoutingManager::new(&std::env::temp_dir().join(uuid::Uuid::new_v4().to_string()));
+        let snapshot = manager.begin(&settings, false).run().await.unwrap();
+        let id = snapshot.id();
+        let mut cache = None;
+        assert!(resolve_routes(&settings, None, &mut cache).is_err());
+        assert!(resolve_routes(&settings, Some(Routes::Reuse(id)), &mut cache).is_err());
+        let wire = serde_json::to_vec(&Routes::Install(snapshot)).unwrap();
+        resolve_routes(
+            &settings,
+            Some(serde_json::from_slice(&wire).unwrap()),
+            &mut cache,
+        )
+        .unwrap();
+        let first = cache.clone().unwrap();
+        assert_eq!(first.rules().domains, ["domain:custom.example"]);
+        resolve_routes(&settings, Some(Routes::Reuse(id)), &mut cache).unwrap();
+        assert!(Arc::ptr_eq(&first, cache.as_ref().unwrap()));
+        settings
+            .allow_domains_lists
+            .push("Services/discord.lst".into());
+        assert!(resolve_routes(&settings, Some(Routes::Reuse(id)), &mut cache).is_err());
+        assert!(Arc::ptr_eq(&first, cache.as_ref().unwrap()));
+    }
 
     #[test]
     fn service_availability_does_not_claim_other_modes() {

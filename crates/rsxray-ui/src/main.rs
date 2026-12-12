@@ -22,8 +22,8 @@ use rsxray_core::models::{
 };
 use rsxray_core::parser::{fetch_subscription, parse_nodes_from_text};
 use rsxray_core::routing_lists::{
-    ALLOW_DOMAINS_PRESETS, AllowDomainsStats, cached_stats,
-    normalize_custom_rule, sync_allow_domains_lists,
+    ALLOW_DOMAINS_PRESETS, AllowDomainsStats, RoutingManager, RoutingSnapshot,
+    normalize_custom_rule,
 };
 use rsxray_core::service_client::{
     install_service_elevated, is_service_running,
@@ -150,7 +150,9 @@ struct App {
     tray_state: Option<TrayState>,
     vps_panel: VpsPanelState,
     allow_domains_stats: AllowDomainsStats,
-    is_syncing_allow_domains: bool,
+    routing: RoutingManager,
+    routing_failed: bool,
+    connect_after_routing: bool,
     custom_rule_input: String,
     service_running: bool,
     is_service_busy: bool,
@@ -183,7 +185,7 @@ enum Message {
     SelectRoutingMode(RoutingMode),
     ToggleAllowDomainsList(String),
     SyncAllowDomainsLists,
-    AllowDomainsSynced(Result<AllowDomainsStats, String>),
+    AllowDomainsSynced(u64, Result<Arc<RoutingSnapshot>, String>),
     CustomRuleInputChanged(String),
     AddCustomRule,
     RemoveCustomRule(String),
@@ -233,8 +235,7 @@ impl App {
 
         let tray_state = Self::create_tray(data.settings.language);
 
-        let allow_domains_stats =
-            cached_stats(storage.data_dir(), &data.settings.allow_domains_lists);
+        let routing = RoutingManager::new(storage.data_dir());
 
         let mut app = Self {
             tab: Tab::Dashboard,
@@ -264,13 +265,16 @@ impl App {
             log_rx: Arc::new(Mutex::new(Some(log_rx))),
             tray_state,
             vps_panel: VpsPanelState::default(),
-            allow_domains_stats,
-            is_syncing_allow_domains: false,
+            allow_domains_stats: AllowDomainsStats::default(),
+            routing,
+            routing_failed: false,
+            connect_after_routing: false,
             custom_rule_input: String::new(),
             service_running: false,
             is_service_busy: false,
         };
 
+        let routes = app.prepare_routing(false);
         if let Err(err) = recovery {
             app.status_message = format!("{}: {err:#}", initial_tr.status_error_prefix);
             app.push_log(app.status_message.clone());
@@ -283,7 +287,10 @@ impl App {
 
         (
             app,
-            Task::perform(is_service_running(), Message::ServiceStatusChecked),
+            Task::batch([
+                routes,
+                Task::perform(is_service_running(), Message::ServiceStatusChecked),
+            ]),
         )
     }
 
@@ -341,6 +348,39 @@ impl App {
         }
     }
 
+    fn prepare_routing(&mut self, refresh: bool) -> Task<Message> {
+        self.routing_failed = false;
+        if self.data.settings.routing_mode != RoutingMode::AllowDomains {
+            self.routing.cancel();
+            return self.apply_routing();
+        }
+        if !refresh && let Some(snapshot) = self.routing.snapshot(&self.data.settings) {
+            self.routing.cancel();
+            self.allow_domains_stats = snapshot.stats();
+            return self.apply_routing();
+        }
+        let job = self.routing.begin(&self.data.settings, refresh);
+        let revision = job.revision();
+        Task::perform(
+            async move { job.run().await.map_err(|e| format!("{e:#}")) },
+            move |result| Message::AllowDomainsSynced(revision, result),
+        )
+    }
+
+    fn apply_routing(&mut self) -> Task<Message> {
+        if self.quitting {
+            return Task::none();
+        }
+        if self.is_busy {
+            self.connect_after_routing = true;
+            return Task::none();
+        }
+        if std::mem::take(&mut self.connect_after_routing) || self.is_connected {
+            return self.start_connection_task();
+        }
+        Task::none()
+    }
+
     fn start_connection_task(&mut self) -> Task<Message> {
         let s = i18n::tr(self.data.settings.language);
         let Some(node_id) = self.data.settings.active_node_id else {
@@ -374,6 +414,17 @@ impl App {
             return Task::none();
         }
 
+        let snapshot = self.routing.snapshot(&self.data.settings);
+        if self.data.settings.routing_mode == RoutingMode::AllowDomains
+            && (snapshot.is_none() || self.routing.loading())
+        {
+            self.connect_after_routing = true;
+            self.status_message = s.allow_domains_syncing.to_string();
+            if !self.routing.loading() {
+                return self.prepare_routing(false);
+            }
+            return Task::none();
+        }
         self.is_busy = true;
         self.status_message = if self.is_connected {
             s.status_reconnecting.to_string()
@@ -387,7 +438,7 @@ impl App {
         Task::perform(
             async move {
                 connection.lock().await
-                    .connect(node, settings, core, use_service, logs)
+                    .connect(node, settings, core, use_service, logs, snapshot)
                     .await
                     .map_err(|e| format!("{e:#}"))
             },
@@ -443,6 +494,11 @@ impl App {
                 if self.is_connected {
                     return self.stop_connection_task();
                 }
+                if std::mem::take(&mut self.connect_after_routing) {
+                    let s = i18n::tr(self.data.settings.language);
+                    self.status_message = s.status_disconnected_msg.to_string();
+                    return Task::none();
+                }
                 self.start_connection_task()
             }
             Message::Reconnect => {
@@ -467,9 +523,13 @@ impl App {
                         self.status_message = s.status_connected_msg.to_string();
                         self.push_log(format!("[RsXray] {}", s.status_connected_msg));
                         self.update_tray_icon();
+                        if self.connect_after_routing && !self.routing.loading() {
+                            return self.apply_routing();
+                        }
                         return self.update(Message::RunUrlTest);
                     }
                     Err(err) => {
+                        self.connect_after_routing = false;
                         self.is_connected = false;
                         self.connected_at = None;
                         self.status_message = format!("{}: {err}", s.status_error_prefix);
@@ -480,6 +540,7 @@ impl App {
                 Task::none()
             }
             Message::DisconnectFinished(res) => {
+                self.connect_after_routing = false;
                 let s = i18n::tr(self.data.settings.language);
                 self.is_busy = false;
                 self.is_connected = false;
@@ -764,17 +825,7 @@ impl App {
             Message::SelectRoutingMode(mode) => {
                 self.data.settings.routing_mode = mode;
                 self.save_data();
-                if mode == RoutingMode::AllowDomains
-                    && self.allow_domains_stats.domain_count == 0
-                    && self.allow_domains_stats.ip_count == 0
-                    && !self.is_syncing_allow_domains
-                {
-                    return self.update(Message::SyncAllowDomainsLists);
-                }
-                if self.is_connected {
-                    return self.update(Message::Reconnect);
-                }
-                Task::none()
+                self.prepare_routing(false)
             }
             Message::ToggleAllowDomainsList(path) => {
                 if let Some(pos) = self
@@ -789,62 +840,31 @@ impl App {
                     self.data.settings.allow_domains_lists.push(path);
                 }
                 self.save_data();
-                self.allow_domains_stats = cached_stats(
-                    self.storage.data_dir(),
-                    &self.data.settings.allow_domains_lists,
-                );
-                if self.data.settings.routing_mode == RoutingMode::AllowDomains {
-                    if self.allow_domains_stats.list_count
-                        < self.data.settings.allow_domains_lists.len()
-                        && !self.is_syncing_allow_domains
-                    {
-                        return self.update(Message::SyncAllowDomainsLists);
-                    }
-                    if self.is_connected {
-                        return self.update(Message::Reconnect);
-                    }
-                }
-                Task::none()
+                self.prepare_routing(false)
             }
-            Message::SyncAllowDomainsLists => {
-                if self.is_syncing_allow_domains {
+            Message::SyncAllowDomainsLists => self.prepare_routing(true),
+            Message::AllowDomainsSynced(revision, result) => {
+                let Some(result) = self.routing.finish(revision, result) else {
                     return Task::none();
-                }
+                };
                 let s = i18n::tr(self.data.settings.language);
-                self.is_syncing_allow_domains = true;
-                self.status_message = s.allow_domains_syncing.to_string();
-                let data_dir = self.storage.data_dir().to_path_buf();
-                let lists = self.data.settings.allow_domains_lists.clone();
-                Task::perform(
-                    async move {
-                        sync_allow_domains_lists(&data_dir, &lists)
-                            .await
-                            .map_err(|e| format!("{e:#}"))
-                    },
-                    Message::AllowDomainsSynced,
-                )
-            }
-            Message::AllowDomainsSynced(res) => {
-                let s = i18n::tr(self.data.settings.language);
-                self.is_syncing_allow_domains = false;
-                match res {
+                match result {
                     Ok(stats) => {
                         self.allow_domains_stats = stats;
                         self.status_message = format!(
                             "allow-domains: {} / {} IP",
                             stats.domain_count, stats.ip_count
                         );
-                        if self.is_connected
-                            && self.data.settings.routing_mode == RoutingMode::AllowDomains
-                        {
-                            return self.update(Message::Reconnect);
-                        }
+                        self.apply_routing()
                     }
                     Err(err) => {
+                        self.connect_after_routing = false;
+                        self.routing_failed = true;
                         self.status_message = format!("{}: {err}", s.status_error_prefix);
+                        self.push_log(self.status_message.clone());
+                        Task::none()
                     }
                 }
-                Task::none()
             }
             Message::CustomRuleInputChanged(val) => {
                 self.custom_rule_input = val;
@@ -873,10 +893,8 @@ impl App {
                 self.custom_rule_input.clear();
                 if added {
                     self.save_data();
-                    if self.is_connected
-                        && self.data.settings.routing_mode == RoutingMode::AllowDomains
-                    {
-                        return self.update(Message::Reconnect);
+                    if self.data.settings.routing_mode == RoutingMode::AllowDomains {
+                        return self.prepare_routing(false);
                     }
                 }
                 Task::none()
@@ -889,10 +907,8 @@ impl App {
                     .retain(|e| e != &entry);
                 if self.data.settings.custom_allow_domains.len() != prev_len {
                     self.save_data();
-                    if self.is_connected
-                        && self.data.settings.routing_mode == RoutingMode::AllowDomains
-                    {
-                        return self.update(Message::Reconnect);
+                    if self.data.settings.routing_mode == RoutingMode::AllowDomains {
+                        return self.prepare_routing(false);
                     }
                 }
                 Task::none()
@@ -2369,6 +2385,8 @@ impl App {
             s.btn_working
         } else if self.is_connected {
             s.btn_disconnect
+        } else if self.connect_after_routing {
+            s.btn_cancel_connect
         } else {
             s.btn_connect
         };
@@ -2723,10 +2741,14 @@ impl App {
             root_col = root_col.push(admin_banner);
         }
         if self.data.settings.routing_mode == RoutingMode::AllowDomains {
-            let stats_text = if self.is_syncing_allow_domains {
+            let stats_text = if self.routing.loading() {
                 text(s.allow_domains_syncing)
                     .size(12)
                     .color(Color::from_rgb(0.60, 0.72, 0.98))
+            } else if self.routing_failed {
+                text(s.allow_domains_failed)
+                    .size(12)
+                    .color(Color::from_rgb(0.95, 0.55, 0.28))
             } else if self.allow_domains_stats.domain_count == 0
                 && self.allow_domains_stats.ip_count == 0
             {
@@ -2815,7 +2837,7 @@ impl App {
                         ))
                         .padding([6, 8])
                         .style(dark_surface_button)
-                        .on_press_maybe(if self.is_syncing_allow_domains {
+                        .on_press_maybe(if self.routing.loading() {
                             None
                         } else {
                             Some(Message::SyncAllowDomainsLists)

@@ -1,9 +1,8 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
-use anyhow::{Context, Result};
-use reqwest::Client;
+mod manager;
+pub use manager::{RoutingJob, RoutingManager, RoutingSnapshot};
 
 const RAW_BASE_URL: &str = "https://raw.githubusercontent.com/mistek131995/allow-domains/main";
 
@@ -84,7 +83,7 @@ pub const ALLOW_DOMAINS_PRESETS: &[AllowDomainPreset] = &[
     },
 ];
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct AllowDomainsRules {
     pub domains: Vec<String>,
     pub ips: Vec<String>,
@@ -130,39 +129,16 @@ fn parse_list_entries(raw: &str, is_subnet: bool) -> Vec<String> {
         .collect()
 }
 
-pub fn load_cached_rules(data_dir: &Path, selected_lists: &[String]) -> AllowDomainsRules {
-    let mut seen_domains = HashSet::new();
-    let mut seen_ips = HashSet::new();
-    let mut domains = Vec::new();
-    let mut ips = Vec::new();
-
-    for list_path in selected_lists {
-        let file_path = cache_file_path(data_dir, list_path);
-        let Ok(raw) = std::fs::read_to_string(&file_path) else {
-            continue;
-        };
-        let subnet = is_subnet_list(list_path);
-        for entry in parse_list_entries(&raw, subnet) {
-            if subnet {
-                if seen_ips.insert(entry.clone()) {
-                    ips.push(entry);
-                }
-            } else if seen_domains.insert(entry.clone()) {
-                domains.push(entry);
-            }
-        }
-    }
-
-    AllowDomainsRules { domains, ips }
-}
-
 fn is_ip_or_cidr(entry: &str) -> bool {
     if entry.parse::<std::net::IpAddr>().is_ok() {
         return true;
     }
     if let Some((ip_part, prefix_part)) = entry.split_once('/') {
-        return ip_part.parse::<std::net::IpAddr>().is_ok()
-            && prefix_part.parse::<u8>().is_ok();
+        return ip_part.parse::<std::net::IpAddr>().is_ok_and(|ip| {
+            prefix_part
+                .parse::<u8>()
+                .is_ok_and(|bits| bits <= if ip.is_ipv4() { 32 } else { 128 })
+        });
     }
     false
 }
@@ -222,6 +198,9 @@ pub fn normalize_custom_rule(raw: &str) -> Option<String> {
 }
 
 pub fn append_custom_rules(rules: &mut AllowDomainsRules, custom_entries: &[String]) {
+    if custom_entries.is_empty() {
+        return;
+    }
     let mut seen_domains: HashSet<String> = rules.domains.iter().cloned().collect();
     let mut seen_ips: HashSet<String> = rules.ips.iter().cloned().collect();
 
@@ -244,48 +223,6 @@ pub fn append_custom_rules(rules: &mut AllowDomainsRules, custom_entries: &[Stri
             }
         }
     }
-}
-
-pub fn cached_stats(data_dir: &Path, selected_lists: &[String]) -> AllowDomainsStats {
-    let rules = load_cached_rules(data_dir, selected_lists);
-    let cached_files = selected_lists
-        .iter()
-        .filter(|p| cache_file_path(data_dir, p).exists())
-        .count();
-    AllowDomainsStats {
-        list_count: cached_files,
-        domain_count: rules.domains.len(),
-        ip_count: rules.ips.len(),
-    }
-}
-
-pub async fn sync_allow_domains_lists(
-    data_dir: &Path,
-    selected_lists: &[String],
-) -> Result<AllowDomainsStats> {
-    let dir = routing_lists_dir(data_dir);
-    std::fs::create_dir_all(&dir)?;
-
-    let client = Client::builder()
-        .timeout(Duration::from_secs(20))
-        .user_agent("RsXray")
-        .build()?;
-
-    for list_path in selected_lists {
-        let url = format!("{RAW_BASE_URL}/{list_path}");
-        let resp = client
-            .get(&url)
-            .send()
-            .await
-            .with_context(|| format!("Failed to download {list_path}"))?
-            .error_for_status()
-            .with_context(|| format!("HTTP error downloading {list_path}"))?;
-        let body = resp.text().await?;
-        let dest = cache_file_path(data_dir, list_path);
-        std::fs::write(&dest, body)?;
-    }
-
-    Ok(cached_stats(data_dir, selected_lists))
 }
 
 #[cfg(test)]

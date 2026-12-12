@@ -5,7 +5,7 @@ edition.workspace = true
 
 [dependencies]
 tokio = { workspace = true }
-serde = { workspace = true }
+serde = { workspace = true, features = ["rc"] }
 serde_json = { workspace = true }
 anyhow = { workspace = true }
 reqwest = { workspace = true }
