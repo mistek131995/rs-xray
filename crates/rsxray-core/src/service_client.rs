@@ -20,6 +20,10 @@ pub enum ServiceRequest {
         socks_port: u16,
         bypass_ips: Vec<String>,
     },
+    UpdateBypassRoutes {
+        socks_port: u16,
+        bypass_ips: Vec<std::net::Ipv4Addr>,
+    },
     StopTun,
     Status,
 }

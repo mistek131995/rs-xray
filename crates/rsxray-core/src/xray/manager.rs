@@ -174,6 +174,7 @@ impl CoreManager {
         cmd.arg("run")
             .arg("-c")
             .arg(&config_path)
+            .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 

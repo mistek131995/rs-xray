@@ -240,7 +240,7 @@ impl TunManager {
             ));
 
             // Add host bypass routes so Xray's upstream connection doesn't loop into TUN
-            self.update_bypass_routes(&server_ips).await;
+            self.update_bypass_routes(&server_ips).await?;
 
             // Spawn tun2socks
             let mut cmd = Command::new(self.tun2socks_path());
@@ -253,6 +253,7 @@ impl TunManager {
                 "warn",
             ])
             .current_dir(&self.tun_dir)
+            .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .creation_flags(CREATE_NO_WINDOW);
@@ -297,24 +298,33 @@ impl TunManager {
     }
 
     /// Updates host bypass routes without restarting the TUN adapter (used for fast server switching).
-    pub async fn update_bypass_routes(&mut self, server_ips: &[String]) {
+    pub async fn update_bypass_routes(&mut self, server_ips: &[String]) -> Result<()> {
         #[cfg(not(windows))]
         {
             let _ = server_ips;
         }
         #[cfg(windows)]
         {
-            for ip in self.bypass_ips.drain(..) {
-                let _ = run_cmd("route", &["delete", &ip]).await;
+            if server_ips.is_empty() || server_ips.iter().any(|ip| ip.parse::<Ipv4Addr>().is_err()) {
+                bail!("Expected at least one valid IPv4 server address");
             }
-            let Some(gw) = &self.orig_gw else {
-                return;
-            };
+            let gw = self.orig_gw.as_deref().context("Missing TUN gateway")?;
+            // Install new routes first. Keep successful changes tracked even on error.
             for ip in server_ips {
-                let _ = run_cmd("route", &["add", ip, "mask", "255.255.255.255", gw]).await;
-                self.bypass_ips.push(ip.clone());
+                if !self.bypass_ips.contains(ip) {
+                    run_cmd("route", &["add", ip, "mask", "255.255.255.255", gw]).await?;
+                    self.bypass_ips.push(ip.clone());
+                }
+            }
+            for index in (0..self.bypass_ips.len()).rev() {
+                let ip = &self.bypass_ips[index];
+                if !server_ips.contains(ip) {
+                    run_cmd("route", &["delete", ip]).await?;
+                    self.bypass_ips.swap_remove(index);
+                }
             }
         }
+        Ok(())
     }
 
     /// Stops tun2socks and removes server bypass routes.

@@ -22,15 +22,15 @@ use rsxray_core::models::{
 };
 use rsxray_core::parser::{fetch_subscription, parse_nodes_from_text};
 use rsxray_core::routing_lists::{
-    ALLOW_DOMAINS_PRESETS, AllowDomainsStats, append_custom_rules, cached_stats,
-    load_cached_rules, normalize_custom_rule, sync_allow_domains_lists,
+    ALLOW_DOMAINS_PRESETS, AllowDomainsStats, cached_stats,
+    normalize_custom_rule, sync_allow_domains_lists,
 };
 use rsxray_core::service_client::{
-    ServiceRequest, install_service_elevated, is_service_running, send_request,
+    install_service_elevated, is_service_running,
     uninstall_service_elevated,
 };
 use rsxray_core::storage::{AppData, Storage};
-use rsxray_core::sysproxy::set_system_proxy;
+use rsxray_core::connection::{self, ConnectionManager};
 use rsxray_core::tun::TunManager;
 use rsxray_core::vps::manager::{
     add_inbound_on_server, control_xray_service, deploy_xray_server, fetch_vps_status_and_stats,
@@ -40,7 +40,6 @@ use rsxray_core::vps::manager::{
 use rsxray_core::vps::models::ServerClient;
 use rsxray_core::vps::server_config::{client_xray_email, to_proxy_node};
 use rsxray_core::vps::ssh::invalidate_pooled_session;
-use rsxray_core::xray::config::generate_xray_config_with_lists;
 use rsxray_core::xray::manager::{
     CoreManager, measure_proxy_url_latency, measure_tcp_latency, query_traffic_stats,
 };
@@ -76,6 +75,13 @@ fn load_tray_icon(active: bool) -> Option<tray_icon::Icon> {
 const APP_TITLE: &str = "RsXray — Universal VPN Client";
 
 fn main() -> iced::Result {
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new(connection::WORKER_ARG)) {
+        if let Err(err) = connection::run_worker() {
+            eprintln!("[RsXray] {err:#}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
     if !single_instance::acquire_or_focus_existing(APP_TITLE) {
         return Ok(());
     }
@@ -120,7 +126,7 @@ struct App {
     storage: Arc<Storage>,
     data: AppData,
     core_manager: Arc<Mutex<CoreManager>>,
-    tun_manager: Arc<Mutex<TunManager>>,
+    connection: Arc<Mutex<ConnectionManager>>,
     is_elevated: bool,
     installed_cores: Vec<InstalledCore>,
     remote_releases: Vec<RemoteCoreRelease>,
@@ -128,7 +134,7 @@ struct App {
     downloading_release_idx: Option<usize>,
     is_connected: bool,
     is_busy: bool,
-    pending_reconnect: bool,
+    quitting: bool,
     connected_at: Option<Instant>,
     last_stats: (u64, u64),
     speed_bps: (u64, u64),
@@ -156,7 +162,7 @@ enum Message {
     ToggleConnect,
     Reconnect,
     ConnectFinished(Result<(), String>),
-    DisconnectFinished,
+    DisconnectFinished(Result<(), String>),
     SelectNode(Uuid),
     DeleteNode(Uuid),
     PingNode(Uuid),
@@ -205,7 +211,6 @@ enum Message {
     TrayClicked(TrayIconEvent),
     TrayMenuClicked(MenuEvent),
     QuitApp,
-    QuitFinished,
     Vps(VpsMessage),
 }
 
@@ -214,7 +219,7 @@ impl App {
         let storage = Arc::new(Storage::new().expect("Failed to initialize storage"));
         let data = storage.load().unwrap_or_default();
         let core_manager = Arc::new(Mutex::new(CoreManager::new(storage.data_dir())));
-        let tun_manager = Arc::new(Mutex::new(TunManager::new(storage.data_dir())));
+        let recovery = ConnectionManager::recover(storage.data_dir());
         let is_elevated = TunManager::is_elevated();
         let installed_cores = {
             let mgr = core_manager.blocking_lock();
@@ -236,7 +241,7 @@ impl App {
             storage,
             data,
             core_manager,
-            tun_manager,
+            connection: Arc::new(Mutex::new(ConnectionManager::default())),
             is_elevated,
             installed_cores,
             remote_releases: Vec::new(),
@@ -244,7 +249,7 @@ impl App {
             downloading_release_idx: None,
             is_connected: false,
             is_busy: false,
-            pending_reconnect: false,
+            quitting: false,
             connected_at: None,
             last_stats: (0, 0),
             speed_bps: (0, 0),
@@ -266,6 +271,10 @@ impl App {
             is_service_busy: false,
         };
 
+        if let Err(err) = recovery {
+            app.status_message = format!("{}: {err:#}", initial_tr.status_error_prefix);
+            app.push_log(app.status_message.clone());
+        }
         if app.data.settings.active_core_version.is_none() {
             if let Some(first) = app.installed_cores.first() {
                 app.data.settings.active_core_version = Some(first.version.clone());
@@ -366,127 +375,21 @@ impl App {
         }
 
         self.is_busy = true;
-        self.status_message = format!("{} {}...", s.status_connecting, node.name);
-        let allow_domains_rules = if self.data.settings.routing_mode == RoutingMode::AllowDomains {
-            let mut rules = load_cached_rules(
-                self.storage.data_dir(),
-                &self.data.settings.allow_domains_lists,
-            );
-            append_custom_rules(&mut rules, &self.data.settings.custom_allow_domains);
-            Some(rules)
+        self.status_message = if self.is_connected {
+            s.status_reconnecting.to_string()
         } else {
-            None
+            format!("{} {}...", s.status_connecting, node.name)
         };
-        let mut config = generate_xray_config_with_lists(
-            &node,
-            &self.data.settings,
-            allow_domains_rules.as_ref(),
-        );
-        let mgr = self.core_manager.clone();
-        let tun = self.tun_manager.clone();
-        let log_tx = self.log_tx.clone();
-        let conn_mode = self.data.settings.connection_mode;
-        let http_port = self.data.settings.http_port;
-        let socks_port = self.data.settings.socks_port;
-        let server_host = node.server.clone();
-
-        let data_dir = self.storage.data_dir().to_path_buf();
+        let connection = self.connection.clone();
+        let settings = self.data.settings.clone();
+        let logs = self.log_tx.clone();
         let use_service = self.service_running && !self.is_elevated;
         Task::perform(
             async move {
-                let resolved_ips = rsxray_core::tun::resolve_ipv4(&server_host).await;
-                if conn_mode == ConnectionMode::Tun {
-                    if let Some(iface) = rsxray_core::tun::detect_default_interface_name().await {
-                        if let Some(outbounds) = config["outbounds"].as_array_mut() {
-                            for ob in outbounds.iter_mut() {
-                                if ob["tag"] == "direct" {
-                                    ob["streamSettings"] = serde_json::json!({
-                                        "sockopt": {
-                                            "interface": iface
-                                        }
-                                    });
-                                }
-                            }
-                        }
-                        let _ = log_tx.send(format!("[TUN] Direct outbound bound to interface: {iface}"));
-                    }
-                }
-                if let Some(first_ip) = resolved_ips.first() {
-                    config["dns"] = serde_json::json!({
-                        "hosts": {
-                            server_host.clone(): first_ip
-                        },
-                        "servers": ["1.1.1.1", "8.8.8.8"]
-                    });
-                    if let Some(vnext) = config["outbounds"][0]["settings"]["vnext"].as_array_mut() {
-                        if let Some(first) = vnext.first_mut() {
-                            first["address"] = serde_json::json!(first_ip);
-                        }
-                    }
-                    if let Some(servers) = config["outbounds"][0]["settings"]["servers"].as_array_mut() {
-                        if let Some(first) = servers.first_mut() {
-                            first["address"] = serde_json::json!(first_ip);
-                        }
-                    }
-                }
-                let bin = PathBuf::from(&core.binary_path);
-                mgr.lock()
+                connection.lock().await
+                    .connect(node, settings, core, use_service, logs)
                     .await
-                    .start(&bin, &config, log_tx.clone())
-                    .await
-                    .map_err(|e| e.to_string())?;
-                match conn_mode {
-                    ConnectionMode::Tun => {
-                        let installer = TunManager::new(&data_dir);
-                        if let Err(e) = installer
-                            .ensure_installed(Some(http_port), &log_tx)
-                            .await
-                        {
-                            mgr.lock().await.stop().await;
-                            return Err(e.to_string());
-                        }
-                        if use_service {
-                            match send_request(ServiceRequest::StartTun {
-                                data_dir: data_dir.to_string_lossy().to_string(),
-                                socks_port,
-                                bypass_ips: resolved_ips,
-                            })
-                            .await
-                            {
-                                Ok(resp) => {
-                                    for l in resp.logs {
-                                        let _ = log_tx.send(l);
-                                    }
-                                    if !resp.ok {
-                                        mgr.lock().await.stop().await;
-                                        return Err(resp.message);
-                                    }
-                                }
-                                Err(e) => {
-                                    mgr.lock().await.stop().await;
-                                    return Err(format!("{e:#}"));
-                                }
-                            }
-                        } else {
-                            let mut tun_guard = tun.lock().await;
-                            if tun_guard.is_running() {
-                                tun_guard.update_bypass_routes(&resolved_ips).await;
-                            } else if let Err(e) = tun_guard
-                                .start(resolved_ips, socks_port, log_tx)
-                                .await
-                            {
-                                drop(tun_guard);
-                                mgr.lock().await.stop().await;
-                                return Err(e.to_string());
-                            }
-                        }
-                    }
-                    ConnectionMode::SystemProxy => {
-                        set_system_proxy(true, http_port).map_err(|e| e.to_string())?;
-                    }
-                    ConnectionMode::LocalOnly => {}
-                }
-                Ok(())
+                    .map_err(|e| format!("{e:#}"))
             },
             Message::ConnectFinished,
         )
@@ -496,20 +399,12 @@ impl App {
         let s = i18n::tr(self.data.settings.language);
         self.is_busy = true;
         self.status_message = s.status_disconnecting.to_string();
-        let mgr = self.core_manager.clone();
-        let tun = self.tun_manager.clone();
-        let http_port = self.data.settings.http_port;
-        let use_service = self.service_running;
+        let connection = self.connection.clone();
         Task::perform(
             async move {
-                if use_service {
-                    let _ = send_request(ServiceRequest::StopTun).await;
-                }
-                tun.lock().await.stop().await;
-                mgr.lock().await.stop().await;
-                let _ = set_system_proxy(false, http_port);
+                connection.lock().await.disconnect().await.map_err(|e| format!("{e:#}"))
             },
-            |_| Message::DisconnectFinished,
+            Message::DisconnectFinished,
         )
     }
 
@@ -546,7 +441,6 @@ impl App {
                     return Task::none();
                 }
                 if self.is_connected {
-                    self.pending_reconnect = false;
                     return self.stop_connection_task();
                 }
                 self.start_connection_task()
@@ -555,30 +449,14 @@ impl App {
                 if self.is_busy {
                     return Task::none();
                 }
-                if self.is_connected {
-                    let s = i18n::tr(self.data.settings.language);
-                    self.pending_reconnect = true;
-                    self.status_message = s.status_reconnecting.to_string();
-                    if self.data.settings.connection_mode == ConnectionMode::Tun
-                        && (self.tun_manager.blocking_lock().is_running() || self.service_running)
-                    {
-                        // Hot-swap: keep TUN adapter up, only restart xray-core
-                        self.is_busy = true;
-                        let mgr = self.core_manager.clone();
-                        return Task::perform(
-                            async move {
-                                mgr.lock().await.stop().await;
-                            },
-                            |_| Message::DisconnectFinished,
-                        );
-                    }
-                    return self.stop_connection_task();
-                }
                 self.start_connection_task()
             }
             Message::ConnectFinished(res) => {
                 let s = i18n::tr(self.data.settings.language);
                 self.is_busy = false;
+                if self.quitting {
+                    return self.stop_connection_task();
+                }
                 match res {
                     Ok(()) => {
                         self.is_connected = true;
@@ -601,22 +479,22 @@ impl App {
                 }
                 Task::none()
             }
-            Message::DisconnectFinished => {
+            Message::DisconnectFinished(res) => {
                 let s = i18n::tr(self.data.settings.language);
                 self.is_busy = false;
                 self.is_connected = false;
                 self.connected_at = None;
                 self.speed_bps = (0, 0);
                 self.url_latency_ms = None;
-                self.update_tray_icon();
-
-                if self.pending_reconnect {
-                    self.pending_reconnect = false;
-                    return self.start_connection_task();
+                self.status_message = match res {
+                    Ok(()) => s.status_disconnected_msg.to_string(),
+                    Err(err) => format!("{}: {err}", s.status_error_prefix),
+                };
+                self.push_log(format!("[RsXray] {}", self.status_message));
+                if self.quitting {
+                    return iced::exit();
                 }
-
-                self.status_message = s.status_disconnected_msg.to_string();
-                self.push_log(format!("[RsXray] {}", s.status_disconnected_msg));
+                self.update_tray_icon();
                 Task::none()
             }
             Message::SelectNode(id) => {
@@ -1058,13 +936,12 @@ impl App {
                 )
             }
             Message::UninstallService => {
-                if self.is_service_busy {
+                if self.is_service_busy || self.is_connected || self.is_busy {
                     return Task::none();
                 }
                 self.is_service_busy = true;
                 Task::perform(
                     async move {
-                        let _ = send_request(ServiceRequest::StopTun).await;
                         let res = tokio::task::spawn_blocking(uninstall_service_elevated)
                             .await
                             .map_err(|e| e.to_string())
@@ -1300,22 +1177,14 @@ impl App {
                 Task::none()
             }
             Message::QuitApp => {
-                let mgr = self.core_manager.clone();
-                let tun = self.tun_manager.clone();
-                let http_port = self.data.settings.http_port;
-                Task::perform(
-                    async move {
-                        let _ = tokio::time::timeout(Duration::from_millis(800), async {
-                            tun.lock().await.stop().await;
-                            mgr.lock().await.stop().await;
-                        })
-                        .await;
-                        let _ = set_system_proxy(false, http_port);
-                    },
-                    |_| Message::QuitFinished,
-                )
+                self.quitting = true;
+                if self.is_busy {
+                    // Finish the in-flight command before closing the session pipe.
+                    Task::none()
+                } else {
+                    self.stop_connection_task()
+                }
             }
-            Message::QuitFinished => iced::exit(),
             Message::Vps(vps_msg) => self.handle_vps_message(vps_msg),
         }
     }

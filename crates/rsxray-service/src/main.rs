@@ -78,19 +78,24 @@ mod win_service {
         Ok(())
     }
 
+    struct ActiveTun {
+        tun: TunManager,
+        socks_port: u16,
+    }
+
     pub async fn run_server(mut shutdown_rx: oneshot::Receiver<()>) {
         let listener = match TcpListener::bind(SERVICE_ADDR).await {
             Ok(l) => l,
             Err(_) => return,
         };
-        let tun_state: Arc<Mutex<Option<TunManager>>> = Arc::new(Mutex::new(None));
+        let tun_state: Arc<Mutex<Option<ActiveTun>>> = Arc::new(Mutex::new(None));
 
         loop {
             tokio::select! {
                 _ = &mut shutdown_rx => {
                     let mut guard = tun_state.lock().await;
-                    if let Some(mut tun) = guard.take() {
-                        tun.stop().await;
+                    if let Some(mut active) = guard.take() {
+                        active.tun.stop().await;
                     }
                     break;
                 }
@@ -106,7 +111,7 @@ mod win_service {
         }
     }
 
-    async fn handle_client(stream: TcpStream, tun_state: Arc<Mutex<Option<TunManager>>>) {
+    async fn handle_client(stream: TcpStream, tun_state: Arc<Mutex<Option<ActiveTun>>>) {
         let (reader, mut writer) = stream.into_split();
         let mut line = String::new();
         let mut buf_reader = BufReader::new(reader);
@@ -117,7 +122,7 @@ mod win_service {
         let resp = match serde_json::from_str::<ServiceRequest>(line.trim()) {
             Ok(ServiceRequest::Ping) => {
                 let mut guard = tun_state.lock().await;
-                let running = guard.as_mut().map(|t| t.is_running()).unwrap_or(false);
+                let running = guard.as_mut().is_some_and(|t| t.tun.is_running());
                 ServiceResponse {
                     ok: true,
                     message: "pong".to_string(),
@@ -127,7 +132,7 @@ mod win_service {
             }
             Ok(ServiceRequest::Status) => {
                 let mut guard = tun_state.lock().await;
-                let running = guard.as_mut().map(|t| t.is_running()).unwrap_or(false);
+                let running = guard.as_mut().is_some_and(|t| t.tun.is_running());
                 ServiceResponse {
                     ok: true,
                     message: if running { "running" } else { "idle" }.to_string(),
@@ -143,7 +148,7 @@ mod win_service {
                 let (log_tx, mut log_rx) = mpsc::unbounded_channel();
                 let mut guard = tun_state.lock().await;
                 if let Some(mut prev) = guard.take() {
-                    prev.stop().await;
+                    prev.tun.stop().await;
                 }
                 let mut tun = TunManager::new(&PathBuf::from(&data_dir));
                 let res = tun.start(bypass_ips, socks_port, log_tx).await;
@@ -153,7 +158,7 @@ mod win_service {
                 }
                 match res {
                     Ok(()) => {
-                        *guard = Some(tun);
+                        *guard = Some(ActiveTun { tun, socks_port });
                         ServiceResponse {
                             ok: true,
                             message: "TUN started".to_string(),
@@ -172,10 +177,34 @@ mod win_service {
                     }
                 }
             }
+            Ok(ServiceRequest::UpdateBypassRoutes { socks_port, bypass_ips }) => {
+                let mut guard = tun_state.lock().await;
+                let active = guard.as_mut().filter(|t| t.socks_port == socks_port);
+                if let Some(active) = active && active.tun.is_running() {
+                    let ips = bypass_ips.iter().map(ToString::to_string).collect::<Vec<_>>();
+                    let result = active.tun.update_bypass_routes(&ips).await;
+                    ServiceResponse {
+                        ok: result.is_ok(),
+                        message: match result {
+                            Ok(()) => "TUN routes updated".to_string(),
+                            Err(e) => format!("{e:#}"),
+                        },
+                        tun_running: active.tun.is_running(),
+                        logs: Vec::new(),
+                    }
+                } else {
+                    ServiceResponse {
+                        ok: false,
+                        message: "No matching TUN adapter".to_string(),
+                        tun_running: false,
+                        logs: Vec::new(),
+                    }
+                }
+            }
             Ok(ServiceRequest::StopTun) => {
                 let mut guard = tun_state.lock().await;
-                if let Some(mut tun) = guard.take() {
-                    tun.stop().await;
+                if let Some(mut active) = guard.take() {
+                    active.tun.stop().await;
                 }
                 ServiceResponse {
                     ok: true,
