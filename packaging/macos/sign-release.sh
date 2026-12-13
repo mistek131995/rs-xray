@@ -18,9 +18,7 @@ security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$password
 export NOTARY_PROFILE=rsxray-ci
 export NOTARY_KEYCHAIN="$keychain"
 xcrun notarytool store-credentials "$NOTARY_PROFILE" --keychain "$NOTARY_KEYCHAIN" --apple-id "$APPLE_ID" --team-id "$TEAM_ID" --password "$NOTARY_PASSWORD"
-if [[ "$MACOS_RELEASE" == tun ]]; then
-    export HOST_PROFILE="$work/host.provisionprofile" PROVIDER_PROFILE="$work/provider.provisionprofile"
-    printf '%s' "${HOST_PROFILE_BASE64:?}" | base64 -D > "$HOST_PROFILE"
-    printf '%s' "${PROVIDER_PROFILE_BASE64:?}" | base64 -D > "$PROVIDER_PROFILE"
-fi
+export HOST_PROFILE="$work/host.provisionprofile" PROVIDER_PROFILE="$work/provider.provisionprofile"
+printf '%s' "${HOST_PROFILE_BASE64:?}" | base64 -D > "$HOST_PROFILE"
+printf '%s' "${PROVIDER_PROFILE_BASE64:?}" | base64 -D > "$PROVIDER_PROFILE"
 bash packaging/macos/package.sh

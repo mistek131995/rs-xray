@@ -30,28 +30,24 @@ ln -s /Applications "$work/image/Applications"
 dmg="rsxray-macos-$arch.dmg"
 if [[ -n "${SIGN_IDENTITY:-}" ]]; then
   : "${NOTARY_PROFILE:?Missing notarytool keychain profile}"
-  signing=()
-  if [[ "${MACOS_RELEASE:-}" == tun ]]; then
-    : "${HOST_PROFILE:?}" "${PROVIDER_PROFILE:?}" "${TEAM_ID:?}"
-    [[ "$TEAM_ID" =~ ^[A-Z0-9]{10}$ ]]
-    provider="target/provider-$(uname -m)"
-    ext="$app/Contents/Library/SystemExtensions/com.rsxray.RsXray.PacketTunnel.systemextension"
-    mkdir -p "$ext/Contents/MacOS"
-    install -m 755 "$provider/PacketTunnel" "$ext/Contents/MacOS/PacketTunnel"
-    cp "$provider/ThirdParty.txt" "$app/Contents/Resources/"
-    cp "$HOST_PROFILE" "$app/Contents/embedded.provisionprofile"
-    cp "$PROVIDER_PROFILE" "$ext/Contents/embedded.provisionprofile"
-    sed -e "s/@TEAM@/$TEAM_ID/g" -e "s/@VERSION@/$version/g" packaging/macos/provider.plist > "$ext/Contents/Info.plist"
-    for item in host provider; do
-      sed "s/@TEAM@/$TEAM_ID/g" "packaging/macos/$item.entitlements" > "$work/$item.entitlements"
-      plutil -lint "$work/$item.entitlements"
-    done
-    plutil -lint "$ext/Contents/Info.plist"
-    codesign --force --timestamp --options runtime --sign "$SIGN_IDENTITY" --entitlements "$work/provider.entitlements" "$ext"
-    codesign --verify --strict "$ext"
-    signing=(--entitlements "$work/host.entitlements")
-  fi
-  codesign --force --timestamp --options runtime --sign "$SIGN_IDENTITY" ${signing[@]+"${signing[@]}"} "$app"
+  : "${HOST_PROFILE:?}" "${PROVIDER_PROFILE:?}" "${TEAM_ID:?}"
+  [[ "$TEAM_ID" =~ ^[A-Z0-9]{10}$ ]]
+  provider="target/provider-$(uname -m)"
+  ext="$app/Contents/Library/SystemExtensions/com.rsxray.RsXray.PacketTunnel.systemextension"
+  mkdir -p "$ext/Contents/MacOS"
+  install -m 755 "$provider/PacketTunnel" "$ext/Contents/MacOS/PacketTunnel"
+  cp "$provider/ThirdParty.txt" "$app/Contents/Resources/"
+  cp "$HOST_PROFILE" "$app/Contents/embedded.provisionprofile"
+  cp "$PROVIDER_PROFILE" "$ext/Contents/embedded.provisionprofile"
+  sed -e "s/@TEAM@/$TEAM_ID/g" -e "s/@VERSION@/$version/g" packaging/macos/provider.plist > "$ext/Contents/Info.plist"
+  for item in host provider; do
+    sed "s/@TEAM@/$TEAM_ID/g" "packaging/macos/$item.entitlements" > "$work/$item.entitlements"
+    plutil -lint "$work/$item.entitlements"
+  done
+  plutil -lint "$ext/Contents/Info.plist"
+  codesign --force --timestamp --options runtime --sign "$SIGN_IDENTITY" --entitlements "$work/provider.entitlements" "$ext"
+  codesign --verify --strict "$ext"
+  codesign --force --timestamp --options runtime --sign "$SIGN_IDENTITY" --entitlements "$work/host.entitlements" "$app"
 else
   codesign --force --sign - "$app"
   dmg="preview-$dmg"

@@ -51,12 +51,10 @@ jobs:
           path: |
             rsxray-windows-x64.zip
             rsxray-windows-x64.zip.sha256
-            target/release/rsxray.exe
-            target/release/rsxray-service.exe
           if-no-files-found: error
 
   build-macos:
-    if: vars.MACOS_RELEASE == 'proxy' || vars.MACOS_RELEASE == 'tun'
+    if: vars.MACOS_RELEASE != ''
     environment: macos-release
     permissions:
       contents: read
@@ -69,8 +67,6 @@ jobs:
           - runner: macos-15-intel
             arch: x86_64
     runs-on: ${{ matrix.runner }}
-    env:
-      MACOS_RELEASE: ${{ vars.MACOS_RELEASE }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -81,14 +77,9 @@ jobs:
           test "$(uname -m)" = "${{ matrix.arch }}"
           version=$(cargo metadata --locked --no-deps --format-version 1 | jq -er '.packages[] | select(.name == "rsxray-ui") | .version')
           test "$GITHUB_REF_NAME" = "v$version"
-          if [[ "$MACOS_RELEASE" == tun ]]; then
-            bash packaging/macos/build-provider.sh
-            cargo test --locked --features macos-tun -p rsxray-core -p rsxray-ui
-            cargo build --release --locked --features macos-tun -p rsxray-ui
-          else
-            cargo test --locked -p rsxray-core -p rsxray-ui
-            cargo build --release --locked -p rsxray-ui
-          fi
+          bash packaging/macos/build-provider.sh
+          cargo test --locked --features macos-tun -p rsxray-core -p rsxray-ui
+          cargo build --release --locked --features macos-tun -p rsxray-ui
       - name: Sign and notarize
         env:
           SIGN_IDENTITY: ${{ secrets.SIGN_IDENTITY }}
@@ -134,4 +125,3 @@ jobs:
           fail_on_unmatched_files: true
           files: |
             release/rsxray-*
-            release/**/rsxray*.exe
