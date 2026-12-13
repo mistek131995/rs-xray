@@ -354,6 +354,13 @@ impl App {
             }
         }
 
+        #[cfg(target_os = "macos")]
+        let initial_macos_network = if app.data.settings.connection_mode == ConnectionMode::SystemProxy {
+            app.update(Message::RefreshMacosNetwork)
+        } else {
+            Task::none()
+        };
+
         (
             app,
             Task::batch([
@@ -364,18 +371,7 @@ impl App {
                 } else {
                     #[cfg(target_os = "macos")]
                     {
-                        if app.data.settings.connection_mode == ConnectionMode::SystemProxy {
-                            Task::perform(
-                                async {
-                                    tokio::task::spawn_blocking(rsxray_core::macos::primary_name)
-                                        .await
-                                        .unwrap_or_default()
-                                },
-                                Message::MacosNetworkUpdated,
-                            )
-                        } else {
-                            Task::none()
-                        }
+                        initial_macos_network
                     }
                     #[cfg(not(target_os = "macos"))]
                     Task::none()
@@ -595,12 +591,7 @@ impl App {
                 if self.is_busy {
                     return Task::none();
                 }
-                #[cfg(target_os = "macos")]
-        if self.data.settings.connection_mode == ConnectionMode::SystemProxy {
-            subs.push(iced::time::every(Duration::from_secs(3)).map(|_| Message::RefreshMacosNetwork));
-        }
-
-        if self.active_mode.is_some() {
+                if self.active_mode.is_some() {
                     return self.stop_connection_task();
                 }
                 if std::mem::take(&mut self.connect_after_routing) {
@@ -2762,12 +2753,7 @@ impl App {
             )
             .padding([10, 20])
             .style(move |theme, status| {
-                #[cfg(target_os = "macos")]
-        if self.data.settings.connection_mode == ConnectionMode::SystemProxy {
-            subs.push(iced::time::every(Duration::from_secs(3)).map(|_| Message::RefreshMacosNetwork));
-        }
-
-        if self.active_mode.is_some() {
+                if self.active_mode.is_some() {
                     button::danger(theme, status)
                 } else {
                     button::primary(theme, status)
