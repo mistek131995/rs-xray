@@ -24,8 +24,17 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: test "$(uname -m)" = "${{ matrix.arch }}"
       - run: cargo test --locked -p rsxray-core -p rsxray-ui
-      - run: cargo test --locked -p rsxray-core mac_keychain_round_trip -- --ignored
+      - name: Test Keychain round trip
         timeout-minutes: 2
+        run: |
+          kc=$(mktemp -u /tmp/rsxray-test-XXXXXX.keychain-db)
+          trap 'security default-keychain -s "$HOME/Library/Keychains/login.keychain-db" || true; security delete-keychain "$kc" || true' EXIT
+          security create-keychain -p test "$kc"
+          security set-keychain-settings -lut 3600 "$kc"
+          security unlock-keychain -p test "$kc"
+          security list-keychains -d user -s "$kc" "$HOME/Library/Keychains/login.keychain-db"
+          security default-keychain -s "$kc"
+          cargo test --locked -p rsxray-core mac_keychain_round_trip -- --ignored
       - run: cargo build --release --locked -p rsxray-ui
       - run: bash packaging/macos/package.sh
       - run: bash packaging/macos/build-provider.sh
