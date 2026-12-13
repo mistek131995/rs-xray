@@ -302,11 +302,8 @@ impl SshSession {
                 }
             }
 
-            if input.is_some() && exit_code.is_none() {
-                return Err(anyhow!("SSH disconnected before confirming the write"));
-            }
             Ok::<CommandOutput, anyhow::Error>(CommandOutput {
-                exit_code: exit_code.unwrap_or_default(),
+                exit_code: exit_code.ok_or_else(|| anyhow!("SSH closed without an exit status"))?,
                 stdout: String::from_utf8_lossy(&stdout).to_string(),
                 stderr: String::from_utf8_lossy(&stderr).to_string(),
             })

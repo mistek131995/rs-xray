@@ -105,15 +105,49 @@ pub async fn fetch_vps_status_and_stats(
         }
     };
     let (revision, mut meta) = metadata?;
-    if status.xray_running {
-        if let Some(items) = &mut meta {
-            let (instance, stats) = query_stats_on_session(&ssh).await?;
-            if apply_stats_to_inbounds(items, &instance, &stats) {
-                save_meta(&ssh, sudo, &revision, items, false).await?;
-            }
-        }
+    if status.xray_running && let Some(items) = &mut meta {
+        persist_traffic(&ssh, sudo, &revision, items, StatsMode::Regular).await?;
     }
     Ok((status, meta, ssh.host_key_fingerprint.clone()))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrafficOutcome {
+    Complete,
+    ApiUnavailable,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StatsMode {
+    Regular,
+    BeforeStop,
+}
+
+async fn persist_traffic(
+    ssh: &SshSession,
+    use_sudo: bool,
+    revision: &str,
+    items: &mut [ServerInbound],
+    mode: StatsMode,
+) -> Result<TrafficOutcome> {
+    if items.iter().all(|ib| ib.clients.is_empty()) {
+        return Ok(TrafficOutcome::Complete);
+    }
+    let Some((instance, stats)) = query_stats_on_session(ssh, mode).await? else {
+        return Ok(TrafficOutcome::ApiUnavailable);
+    };
+    if apply_stats_to_inbounds(items, &instance, &stats) {
+        save_meta(ssh, use_sudo, revision, items, false).await?;
+    }
+    Ok(TrafficOutcome::Complete)
+}
+
+async fn save_before_stop(ssh: &SshSession, use_sudo: bool) -> Result<TrafficOutcome> {
+    let (revision, meta) = query_meta_on_session(ssh, use_sudo).await?;
+    if let Some(mut items) = meta {
+        return persist_traffic(ssh, use_sudo, &revision, &mut items, StatsMode::BeforeStop).await;
+    }
+    Ok(TrafficOutcome::Complete)
 }
 
 async fn query_meta_on_session(
@@ -256,20 +290,65 @@ echo "DISK=$(df -BG / 2>/dev/null | awk 'NR==2 {gsub("G","",$3); gsub("G","",$2)
     Ok(status)
 }
 
-async fn query_stats_on_session(ssh: &SshSession) -> Result<(String, TrafficStats)> {
-    let raw = ssh
-        .exec_checked(
-            r#"
+async fn query_stats_on_session(
+    ssh: &SshSession,
+    mode: StatsMode,
+) -> Result<Option<(String, TrafficStats)>> {
+    // Limit only the VPS-local command. Transport failures must never be treated as API failures.
+    let prefix = match mode {
+        StatsMode::Regular => "set --",
+        // Reserve the fifth second for a query process that ignores SIGTERM.
+        StatsMode::BeforeStop => "export LC_ALL=C; set -- timeout --verbose -k 1s 4s",
+    };
+    let script = r#"
 instance() { systemctl show xray -p InvocationID -p MainPID | tr '\n' ' '; }
 before=$(instance)
-case "$before" in *MainPID=0*|"") exit 0;; esac
-echo "$before"
-xray api statsquery --server=127.0.0.1:10085 -pattern 'user>>>' || exit 1
+case "$before" in
+  *MainPID=0*) echo stopped; exit 0;;
+  *MainPID=*) ;;
+  *) echo "Cannot read Xray service state" >&2; exit 1;;
+esac
+stats=$("$@" xray api statsquery --server=127.0.0.1:10085 -pattern 'user>>>')
+rc=$?
 test "$before" = "$(instance)" || { echo "Xray restarted during traffic query" >&2; exit 1; }
-"#,
-        )
-        .await?;
-    if raw.is_empty() {
+if [ "$rc" -ne 0 ]; then
+    printf '%s\n' "$stats" >&2
+    case "$rc" in
+        124) exit 74;;
+        125|126|127) exit 1;;
+        *) exit 75;;
+    esac
+fi
+printf '%s\n%s\n' "$before" "$stats"
+"#;
+    let out = ssh.exec(&format!("{prefix}\n{script}")).await?;
+    interpret_stats(mode, out.exit_code, &out.stdout, &out.stderr)
+}
+
+fn interpret_stats(
+    mode: StatsMode,
+    code: u32,
+    stdout: &str,
+    stderr: &str,
+) -> Result<Option<(String, TrafficStats)>> {
+    if mode == StatsMode::BeforeStop {
+        let error = stderr.to_ascii_lowercase();
+        let unavailable = [
+            "connection refused", "connection reset by peer", "context deadline exceeded",
+            "deadlineexceeded", "i/o timeout", "code = unavailable", "connection timed out",
+        ].iter().any(|message| error.contains(message));
+        // GNU timeout may return 137 instead of 124 after killing the query.
+        let timed_out = error.contains("timeout: sending signal");
+        if code == 74 || (code == 75 && (unavailable || timed_out)) {
+            return Ok(None);
+        }
+    }
+    anyhow::ensure!(code == 0, "Xray stats query failed: {}", stderr.trim());
+    parse_service_stats(stdout).map(Some)
+}
+
+fn parse_service_stats(raw: &str) -> Result<(String, TrafficStats)> {
+    if raw.trim() == "stopped" {
         return Ok((String::new(), HashMap::new()));
     }
     let (instance, data) = raw
@@ -447,7 +526,9 @@ async fn atomic_write_and_restart(
 ) -> Result<()> {
     let (revision, meta) = query_meta_on_session(ssh, use_sudo).await?;
     if let Some(mut saved) = meta {
-        let (instance, stats) = query_stats_on_session(ssh).await?;
+        let (instance, stats) = query_stats_on_session(ssh, StatsMode::Regular)
+            .await?
+            .ok_or_else(|| anyhow!("Xray API unavailable"))?;
         apply_stats_to_inbounds(&mut saved, &instance, &stats);
         merge_saved_stats(inbounds, &saved);
     }
@@ -841,7 +922,7 @@ pub async fn regenerate_reality_keys(
 pub async fn upgrade_xray_on_server(
     server: &VpsServer,
     target_version: Option<&str>,
-) -> Result<VpsStatus> {
+) -> Result<(VpsStatus, TrafficOutcome)> {
     let ssh = pooled_session(server).await?;
     let use_sudo = server.username != "root";
     let sudo = if use_sudo { "sudo -n " } else { "" };
@@ -870,6 +951,7 @@ pub async fn upgrade_xray_on_server(
             .to_string()
     };
 
+    let stage = format!("/tmp/rsxray-upgrade-{}", Uuid::new_v4());
     let script = format!(
         r#"set -e
 ARCH=$(uname -m)
@@ -879,13 +961,31 @@ case "$ARCH" in
   armv7l) XRAY_ARCH="arm32-v7a" ;;
   *) echo "Unsupported arch: $ARCH" >&2; exit 1 ;;
 esac
-curl -fsSL -o /tmp/rsxray-core.zip "{download_url}"
-rm -rf /tmp/rsxray-dist
-unzip -oq /tmp/rsxray-core.zip -d /tmp/rsxray-dist
-{sudo}install -m 755 /tmp/rsxray-dist/xray /usr/local/bin/xray
-if [ -f /tmp/rsxray-dist/geoip.dat ]; then {sudo}cp -f /tmp/rsxray-dist/geoip.dat /usr/local/share/xray/; fi
-if [ -f /tmp/rsxray-dist/geosite.dat ]; then {sudo}cp -f /tmp/rsxray-dist/geosite.dat /usr/local/share/xray/; fi
-rm -rf /tmp/rsxray-core.zip /tmp/rsxray-dist
+mkdir -m 700 {stage}
+curl -fsSL -o {stage}/core.zip "{download_url}"
+unzip -oq {stage}/core.zip -d {stage}/dist"#
+    );
+    // Keep counting traffic during the download, then sample with the old binary.
+    let prepare = async {
+        ssh.exec_checked_with_timeout(&script, LONG_CMD_TIMEOUT)
+            .await?;
+        save_before_stop(&ssh, use_sudo).await
+    }
+    .await;
+    let traffic = match prepare {
+        Ok(outcome) => outcome,
+        Err(err) => {
+            let _ = ssh.exec(&format!("rm -rf {stage}")).await;
+            return Err(err);
+        }
+    };
+
+    let script = format!(
+        r#"set -e
+trap 'rm -rf {stage}' EXIT
+{sudo}install -m 755 {stage}/dist/xray /usr/local/bin/xray
+if [ -f {stage}/dist/geoip.dat ]; then {sudo}cp -f {stage}/dist/geoip.dat /usr/local/share/xray/; fi
+if [ -f {stage}/dist/geosite.dat ]; then {sudo}cp -f {stage}/dist/geosite.dat /usr/local/share/xray/; fi
 {sudo}systemctl restart xray"#
     );
 
@@ -894,7 +994,7 @@ rm -rf /tmp/rsxray-core.zip /tmp/rsxray-dist
         return Err(anyhow!("Upgrade failed (exit {}): {}", out.exit_code, out.stderr.trim()));
     }
 
-    query_status_on_session(&ssh).await
+    Ok((query_status_on_session(&ssh).await?, traffic))
 }
 
 /// Stops, disables, and removes Xray-core, its systemd service, and configs from the remote VPS.
@@ -935,8 +1035,14 @@ pub async fn sync_server_config(server: &VpsServer) -> Result<Vec<ServerInbound>
 }
 
 /// Starts, stops, or restarts `xray.service` on the remote VPS.
-pub async fn control_xray_service(server: &VpsServer, action: ServiceAction) -> Result<()> {
+pub async fn control_xray_service(server: &VpsServer, action: ServiceAction) -> Result<TrafficOutcome> {
     let ssh = pooled_session(server).await?;
+    let traffic = match action {
+        ServiceAction::Start => TrafficOutcome::Complete,
+        ServiceAction::Stop | ServiceAction::Restart => {
+            save_before_stop(&ssh, server.username != "root").await?
+        }
+    };
     let sudo = if server.username == "root" { "" } else { "sudo -n " };
     let verb = match action {
         ServiceAction::Start => "start",
@@ -947,7 +1053,7 @@ pub async fn control_xray_service(server: &VpsServer, action: ServiceAction) -> 
         invalidate_pooled_session(&server.host, server.port, &server.username).await;
         return Err(e);
     }
-    Ok(())
+    Ok(traffic)
 }
 
 /// Fetches recent `xray.service` journald logs from the remote VPS.
@@ -1002,6 +1108,58 @@ mod tests {
             "id": Uuid::new_v4(), "tag": "test", "port": 443, "protocol": Protocol::Vless,
             "clients": [{"id": Uuid::new_v4(), "name": "alice", "credential": "test", "up_bytes": 100}]
         }])).unwrap()
+    }
+
+    #[test]
+    fn only_final_read_can_skip_an_unreachable_api() {
+        for (code, message) in [
+            (74, ""),
+            (75, "timeout: sending signal KILL to command 'xray'"),
+            (75, "dial tcp 127.0.0.1:10085: connect: connection refused"),
+            (75, "rpc error: code = Unavailable"),
+            (75, "context deadline exceeded"),
+        ] {
+            assert!(interpret_stats(StatsMode::BeforeStop, code, "", message).unwrap().is_none());
+            assert!(interpret_stats(StatsMode::Regular, code, "", message).is_err());
+        }
+    }
+
+    #[test]
+    fn final_read_does_not_ignore_other_failures() {
+        for (code, message) in [
+            (1, "Xray restarted during traffic query"),
+            (1, "timeout: command not found"),
+            (75, "invalid argument"),
+            (255, "connection refused"),
+        ] {
+            assert!(interpret_stats(StatsMode::BeforeStop, code, "", message).is_err());
+        }
+        assert!(interpret_stats(StatsMode::BeforeStop, 0, "MainPID=12\n{", "").is_err());
+        assert!(interpret_stats(StatsMode::BeforeStop, 0, "stopped\n", "").unwrap().is_some());
+    }
+
+    #[test]
+    fn stopped_service_is_distinct_from_a_failed_final_read() {
+        assert!(parse_service_stats("stopped\n").unwrap().1.is_empty());
+        assert!(parse_service_stats("").is_err());
+        assert!(parse_service_stats("MainPID=12\n{").is_err());
+    }
+
+    #[test]
+    fn final_sample_survives_stop_and_next_start() {
+        let mut saved = legacy_inbounds();
+        for (pid, bytes) in [(12, 20), (12, 25), (13, 3)] {
+            let raw = format!(
+                "MainPID={pid}\n{}",
+                serde_json::json!({"stat": [{
+                    "name": "user>>>alice>>>traffic>>>uplink", "value": bytes
+                }]})
+            );
+            let (instance, stats) = parse_service_stats(&raw).unwrap();
+            apply_stats_to_inbounds(&mut saved, &instance, &stats);
+            saved = serde_json::from_slice(&serde_json::to_vec(&saved).unwrap()).unwrap();
+        }
+        assert_eq!(saved[0].clients[0].up_bytes, 128);
     }
 
     #[test]

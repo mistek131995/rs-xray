@@ -33,6 +33,7 @@ use rsxray_core::storage::{AppData, Storage};
 use rsxray_core::connection::{self, ConnectionManager};
 use rsxray_core::tun::TunManager;
 use rsxray_core::vps::manager::{
+    TrafficOutcome, fetch_vps_status,
     add_inbound_on_server, control_xray_service, deploy_xray_server, fetch_vps_status_and_stats,
     fetch_xray_logs, regenerate_reality_keys, sync_server_config, uninstall_xray_on_server,
     update_inbound_on_server, upgrade_xray_on_server,
@@ -1702,7 +1703,7 @@ impl App {
             VpsMessage::XrayUpgraded(srv_id, res) => {
                 self.vps_panel.clear_server_busy(srv_id);
                 match res {
-                    Ok(status) => {
+                    Ok((status, traffic)) => {
                         if let Some(srv) = self.data.vps_servers.iter_mut().find(|v| v.id == srv_id)
                         {
                             srv.xray_installed = status.xray_installed;
@@ -1712,6 +1713,10 @@ impl App {
                         }
                         let _ = self.storage.save(&self.data);
                         self.status_message = s.vps_upgraded.to_string();
+                        if traffic == TrafficOutcome::ApiUnavailable {
+                            self.status_message.push_str(" · ");
+                            self.status_message.push_str(s.vps_traffic_warning);
+                        }
                     }
                     Err(err) => {
                         self.status_message = format!("{}: {err}", s.status_error_prefix);
@@ -1850,10 +1855,10 @@ impl App {
                             .await
                             .map_err(|e| format!("{e:#}"))
                     },
-                    move |res| Message::Vps(VpsMessage::StatusFetched(srv_id, res)),
+                    move |res| Message::Vps(VpsMessage::StatusFetched(srv_id, TrafficOutcome::Complete, res)),
                 )
             }
-            VpsMessage::StatusFetched(srv_id, res) => {
+            VpsMessage::StatusFetched(srv_id, traffic, res) => {
                 self.vps_panel.clear_server_busy(srv_id);
                 match res {
                     Ok((status, maybe_inbounds, fp)) => {
@@ -1880,6 +1885,10 @@ impl App {
                         }
                         self.status_message = format!("{}: {err}", s.vps_status_failed);
                     }
+                }
+                if traffic == TrafficOutcome::ApiUnavailable {
+                    self.status_message.push_str(" · ");
+                    self.status_message.push_str(s.vps_traffic_warning);
                 }
                 Task::none()
             }
@@ -1915,7 +1924,24 @@ impl App {
             VpsMessage::ServiceControlled(srv_id, res) => {
                 self.vps_panel.clear_server_busy(srv_id);
                 match res {
-                    Ok(()) => self.handle_vps_message(VpsMessage::RefreshStatus(srv_id)),
+                    Ok(TrafficOutcome::Complete) => self.handle_vps_message(VpsMessage::RefreshStatus(srv_id)),
+                    Ok(TrafficOutcome::ApiUnavailable) => {
+                        self.status_message = s.vps_traffic_warning.to_string();
+                        let Some(srv) = self.data.vps_servers.iter().find(|s| s.id == srv_id).cloned()
+                        else {
+                            return Task::none();
+                        };
+                        // Do not immediately retry the same unavailable statistics API.
+                        self.vps_panel.set_server_busy(srv_id, None);
+                        Task::perform(
+                            async move {
+                                fetch_vps_status(&srv).await
+                                    .map(|status| (status, None, srv.host_key_fingerprint))
+                                    .map_err(|e| format!("{e:#}"))
+                            },
+                            move |res| Message::Vps(VpsMessage::StatusFetched(srv_id, TrafficOutcome::ApiUnavailable, res)),
+                        )
+                    }
                     Err(err) => {
                         self.status_message = format!("{}: {err}", s.vps_config_sync_failed);
                         Task::none()

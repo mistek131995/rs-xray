@@ -8,6 +8,7 @@ use iced::{Alignment, Background, Border, Color, Element, Length};
 use qrcode::QrCode;
 use qrcode::render::svg as qr_svg;
 use rsxray_core::models::{Language, Protocol, ProxyNode, Transport};
+use rsxray_core::vps::manager::TrafficOutcome;
 use rsxray_core::vps::models::{
     DeployOptions, InboundSpec, SecurityKind, ServerInbound, ServiceAction, SshAuth,
     TransportKind, VpsServer, VpsStatus,
@@ -65,7 +66,7 @@ pub enum VpsMessage {
     InboundUpdated(Uuid, Result<Vec<ServerInbound>, String>),
     RegenerateRealityKeys(Uuid, Uuid),
     UpgradeXray(Uuid),
-    XrayUpgraded(Uuid, Result<VpsStatus, String>),
+    XrayUpgraded(Uuid, Result<(VpsStatus, TrafficOutcome), String>),
     XrayUninstalled(Uuid, Result<VpsStatus, String>),
     RequestDelete(DeleteTarget),
     CancelDelete,
@@ -73,6 +74,7 @@ pub enum VpsMessage {
     RefreshStatus(Uuid),
     StatusFetched(
         Uuid,
+        TrafficOutcome,
         Result<
             (
                 VpsStatus,
@@ -84,7 +86,7 @@ pub enum VpsMessage {
     ),
     TrustNewHostKey(Uuid),
     ControlService(Uuid, ServiceAction),
-    ServiceControlled(Uuid, Result<(), String>),
+    ServiceControlled(Uuid, Result<TrafficOutcome, String>),
     FetchLogs(Uuid),
     LogsFetched(Uuid, Result<String, String>),
     CloseLogs,
