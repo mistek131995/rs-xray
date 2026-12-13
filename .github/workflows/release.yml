@@ -82,7 +82,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: macos-release-${{ matrix.arch }}
-          path: dist/preview-rsxray-macos-*
+          path: dist/rsxray-macos-*
           if-no-files-found: error
 
   publish:
@@ -100,8 +100,8 @@ jobs:
         working-directory: release
         run: |
           test -f rsxray-windows-x64.zip.sha256
-          test -f preview-rsxray-macos-arm64.dmg.sha256
-          test -f preview-rsxray-macos-x64.dmg.sha256
+          test -f rsxray-macos-arm64.dmg.sha256
+          test -f rsxray-macos-x64.dmg.sha256
           sha256sum --check *.sha256
       - uses: softprops/action-gh-release@v2
         with:
@@ -109,4 +109,3 @@ jobs:
           fail_on_unmatched_files: true
           files: |
             release/rsxray-*
-            release/preview-rsxray-*

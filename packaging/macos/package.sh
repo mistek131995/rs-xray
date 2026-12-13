@@ -50,7 +50,6 @@ if [[ -n "${SIGN_IDENTITY:-}" ]]; then
   codesign --force --timestamp --options runtime --sign "$SIGN_IDENTITY" --entitlements "$work/host.entitlements" "$app"
 else
   codesign --force --sign - "$app"
-  dmg="preview-$dmg"
 fi
 codesign --verify --strict --verbose "$app"
 if [[ -n "${SIGN_IDENTITY:-}" ]]; then
