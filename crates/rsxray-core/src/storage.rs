@@ -82,6 +82,7 @@ mod tests {
 
         let data: AppData = serde_json::from_str(legacy_json).expect("legacy state should parse");
         assert!(data.vps_servers.is_empty());
+        assert!(!data.settings.auto_check_app_updates);
         assert_eq!(data.settings.socks_port, 10808);
     }
 }

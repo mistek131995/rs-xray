@@ -3,6 +3,7 @@
 mod i18n;
 mod icons;
 mod single_instance;
+mod updates;
 mod vps_panel;
 
 use std::collections::HashSet;
@@ -123,6 +124,7 @@ struct TrayState {
 }
 
 struct App {
+    updates: updates::Panel,
     tab: Tab,
     storage: Arc<Storage>,
     data: AppData,
@@ -161,6 +163,7 @@ struct App {
 
 #[derive(Debug, Clone)]
 enum Message {
+    Updates(updates::Action),
     SwitchTab(Tab),
     ToggleConnect,
     Reconnect,
@@ -239,6 +242,7 @@ impl App {
         let routing = RoutingManager::new(storage.data_dir());
 
         let mut app = Self {
+            updates: updates::Panel::new(&storage),
             tab: Tab::Dashboard,
             storage,
             data,
@@ -276,6 +280,7 @@ impl App {
         };
 
         let routes = app.prepare_routing(false);
+        let check_updates = app.handle_update_action(updates::Action::Automatic);
         if let Err(err) = recovery {
             app.status_message = format!("{}: {err:#}", initial_tr.status_error_prefix);
             app.push_log(app.status_message.clone());
@@ -290,6 +295,7 @@ impl App {
             app,
             Task::batch([
                 routes,
+                check_updates,
                 Task::perform(is_service_running(), Message::ServiceStatusChecked),
             ]),
         )
@@ -462,7 +468,9 @@ impl App {
 
     fn update(&mut self, message: Message) -> Task<Message> {
         match message {
+            Message::Updates(action) => self.handle_update_action(action),
             Message::SwitchTab(tab) => {
+                self.updates.visible = false;
                 self.tab = tab;
                 if tab == Tab::Cores
                     && self.remote_releases.is_empty()
@@ -2226,19 +2234,35 @@ impl App {
             );
         }
 
+        if self.data.settings.auto_check_app_updates && !self.updates.checking {
+            subs.push(
+                iced::time::every(Duration::from_secs(3600))
+                    .map(|_| Message::Updates(updates::Action::Automatic)),
+            );
+        }
+        if self.updates.waiting_for_limit() {
+            subs.push(
+                iced::time::every(Duration::from_secs(1))
+                    .map(|_| Message::Updates(updates::Action::Refresh)),
+            );
+        }
         Subscription::batch(subs)
     }
 
     fn view(&self) -> Element<'_, Message> {
         let sidebar = self.view_sidebar();
-        let content = match self.tab {
-            Tab::Dashboard => self.view_dashboard(),
-            Tab::Cores => self.view_cores(),
-            Tab::VpsPanel => self
-                .vps_panel
-                .view(&self.data.vps_servers, self.data.settings.language)
-                .map(Message::Vps),
-            Tab::Logs => self.view_logs(),
+        let content = if self.updates.visible {
+            self.view_updates()
+        } else {
+            match self.tab {
+                Tab::Dashboard => self.view_dashboard(),
+                Tab::Cores => self.view_cores(),
+                Tab::VpsPanel => self
+                    .vps_panel
+                    .view(&self.data.vps_servers, self.data.settings.language)
+                    .map(Message::Vps),
+                Tab::Logs => self.view_logs(),
+            }
         };
 
         let body = row![
@@ -2308,7 +2332,7 @@ impl App {
     fn view_sidebar(&self) -> Element<'_, Message> {
         let s = i18n::tr(self.data.settings.language);
         let nav_btn = |icon_bytes: &'static [u8], label: &'static str, tab: Tab| {
-            let active = self.tab == tab;
+            let active = !self.updates.visible && self.tab == tab;
             let icon_color = if active {
                 Color::WHITE
             } else {
@@ -2352,9 +2376,7 @@ impl App {
                     Message::SelectLanguage,
                 )
                 .width(Length::Fill),
-                text(concat!("v", env!("CARGO_PKG_VERSION")))
-                    .size(11)
-                    .color(Color::from_rgb(0.45, 0.48, 0.55)),
+                self.update_button(),
             ]
             .spacing(8),
         )

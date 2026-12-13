@@ -200,6 +200,8 @@ pub enum ConnectionMode {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppSettings {
     #[serde(default)]
+    pub auto_check_app_updates: bool,
+    #[serde(default)]
     pub language: Language,
     pub active_core_version: Option<String>,
     pub active_node_id: Option<Uuid>,
@@ -234,6 +236,7 @@ impl Default for AppSettings {
     fn default() -> Self {
         Self {
             language: Language::Russian,
+            auto_check_app_updates: false,
             active_core_version: None,
             active_node_id: None,
             socks_port: 10808,

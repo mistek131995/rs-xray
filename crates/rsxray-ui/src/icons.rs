@@ -44,3 +44,5 @@ pub fn render<'a, M: 'a>(bytes: &'static [u8], size: f32, color: Color) -> Eleme
         .style(move |_, _| svg::Style { color: Some(color) })
         .into()
 }
+pub const ICON_UPDATE: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 17V7m-4 4 4-4 4 4"/></svg>"#;
+pub const ICON_PACKAGE: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"><path d="M12 2 2 7v10l10 5 10-5V7zM2 7l10 5 10-5M12 12v10M7 4.5l10 5"/></svg>"#;

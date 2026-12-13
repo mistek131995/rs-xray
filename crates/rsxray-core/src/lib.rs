@@ -1,3 +1,4 @@
+pub mod app_update;
 pub mod connection;
 pub mod models;
 pub mod parser;
