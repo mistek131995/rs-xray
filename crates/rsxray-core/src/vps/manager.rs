@@ -26,7 +26,7 @@ async fn pooled_session(server: &VpsServer) -> Result<Arc<SshSession>> {
         &server.host,
         server.port,
         &server.username,
-        &server.auth,
+        &server.ssh_auth()?,
         server.host_key_fingerprint.as_deref(),
     )
     .await
@@ -568,7 +568,7 @@ pub async fn deploy_xray_server(
         &server.host,
         server.port,
         &server.username,
-        &server.auth,
+        &server.ssh_auth()?,
         server.host_key_fingerprint.as_deref(),
     )
     .await?;

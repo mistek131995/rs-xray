@@ -1,0 +1,37 @@
+name: macOS preview
+on:
+  pull_request:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  macos:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            arch: arm64
+          - runner: macos-15-intel
+            arch: x86_64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: test "$(uname -m)" = "${{ matrix.arch }}"
+      - run: cargo test --locked -p rsxray-core -p rsxray-ui
+      - run: cargo test --locked -p rsxray-core mac_keychain_round_trip -- --ignored
+        timeout-minutes: 2
+      - run: cargo build --release --locked -p rsxray-ui
+      - run: bash packaging/macos/package.sh
+      - run: bash packaging/macos/build-provider.sh
+      - run: cargo check --locked --features macos-tun -p rsxray-ui
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-preview-${{ matrix.arch }}
+          path: dist/preview-*
+          if-no-files-found: error

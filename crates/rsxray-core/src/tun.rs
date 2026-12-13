@@ -1,30 +1,42 @@
 use std::io::{Cursor, Read};
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
+#[cfg(windows)]
 use std::process::Stdio;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
+#[cfg(windows)]
 use tokio::io::{AsyncBufReadExt, BufReader};
-use tokio::process::{Child, Command};
+use tokio::process::Child;
+#[cfg(windows)]
+use tokio::process::Command;
 use tokio::sync::mpsc::UnboundedSender;
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 
+#[cfg(windows)]
 const TUN_IFACE_NAME: &str = "RsXrayTun";
+#[cfg(windows)]
 const TUN_IP: &str = "172.19.0.1";
+#[cfg(windows)]
 const TUN_MASK: &str = "255.255.255.252";
+#[cfg(windows)]
 const TUN_GW: &str = "172.19.0.2";
+#[cfg(windows)]
 const WINTUN_ZIP_URL: &str = "https://www.wintun.net/builds/wintun-0.14.1.zip";
 
 /// Manages `tun2socks` + `wintun.dll` and system routing for TUN mode.
 pub struct TunManager {
     tun_dir: PathBuf,
     child: Option<Child>,
+    #[cfg(windows)]
     bypass_ips: Vec<String>,
+    #[cfg(windows)]
     orig_gw: Option<String>,
+    #[cfg(windows)]
     prev_disable_smhnr: Option<Option<u32>>,
 }
 
@@ -33,8 +45,11 @@ impl TunManager {
         Self {
             tun_dir: base_data_dir.join("cores").join("tun"),
             child: None,
+            #[cfg(windows)]
             bypass_ips: Vec::new(),
+            #[cfg(windows)]
             orig_gw: None,
+            #[cfg(windows)]
             prev_disable_smhnr: None,
         }
     }

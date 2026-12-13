@@ -190,9 +190,10 @@ impl std::fmt::Display for Language {
 /// How system traffic is routed into the proxy core.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum ConnectionMode {
-    #[default]
+    #[cfg_attr(windows, default)]
     SystemProxy,
     Tun,
+    #[cfg_attr(not(windows), default)]
     LocalOnly,
 }
 
@@ -243,8 +244,8 @@ impl Default for AppSettings {
             http_port: 10809,
             api_port: 10085,
             routing_mode: RoutingMode::GlobalProxy,
-            connection_mode: ConnectionMode::SystemProxy,
-            enable_system_proxy: true,
+            connection_mode: ConnectionMode::default(),
+            enable_system_proxy: cfg!(windows),
             enable_tun: false,
             ping_interval_secs: 30,
             allow_domains_lists: crate::routing_lists::default_allow_domains_lists(),

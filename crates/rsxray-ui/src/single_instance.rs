@@ -2,11 +2,21 @@ use std::sync::Mutex;
 
 static INSTANCE_GUARD: Mutex<Option<SingleInstanceGuard>> = Mutex::new(None);
 
+#[cfg(not(windows))]
+static ACTIVATION_RX: Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<()>>> = Mutex::new(None);
+
+#[cfg(not(windows))]
+pub fn take_activation_rx() -> Option<tokio::sync::mpsc::UnboundedReceiver<()>> {
+    ACTIVATION_RX.lock().ok()?.take()
+}
+
 #[cfg(windows)]
 struct SingleInstanceGuard(isize);
 
 #[cfg(not(windows))]
-struct SingleInstanceGuard;
+struct SingleInstanceGuard {
+    _lock: std::fs::File,
+}
 
 #[cfg(windows)]
 impl Drop for SingleInstanceGuard {
@@ -18,6 +28,40 @@ impl Drop for SingleInstanceGuard {
             self.0 = 0;
         }
     }
+}
+
+#[cfg(any(not(windows), test))]
+fn lock_ui(dir: &std::path::Path) -> std::io::Result<std::fs::File> {
+    let file = std::fs::File::options()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(dir.join("ui.lock"))?;
+    file.try_lock()?;
+    Ok(file)
+}
+
+#[test]
+fn ui_lock_excludes_another_process_until_released() {
+    const CHILD: &str = "RSXRAY_TEST_UI_LOCK_DIR";
+    if let Some(path) = std::env::var_os(CHILD) {
+        let err = lock_ui(std::path::Path::new(&path)).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
+        return;
+    }
+    let path = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+    std::fs::create_dir(&path).unwrap();
+    let lock = lock_ui(&path).unwrap();
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .arg("ui_lock_excludes_another_process_until_released")
+        .env(CHILD, &path)
+        .status()
+        .unwrap();
+    drop(lock);
+    drop(lock_ui(&path).unwrap());
+    std::fs::remove_file(path.join("ui.lock")).unwrap();
+    std::fs::remove_dir(path).unwrap();
+    assert!(status.success());
 }
 
 /// Attempts to acquire the global single-instance lock.
@@ -53,10 +97,37 @@ pub fn acquire_or_focus_existing(window_title: &str) -> bool {
     #[cfg(not(windows))]
     {
         let _ = window_title;
-        if let Ok(mut slot) = INSTANCE_GUARD.lock() {
-            *slot = Some(SingleInstanceGuard);
+        let lock = (|| -> std::io::Result<_> {
+            let storage = rsxray_core::storage::Storage::new().map_err(std::io::Error::other)?;
+            let file = lock_ui(storage.data_dir())?;
+            Ok((storage.data_dir().to_owned(), file))
+        })();
+        match lock {
+            Ok((data_dir, file)) => {
+                *INSTANCE_GUARD.lock().unwrap() = Some(SingleInstanceGuard { _lock: file });
+                let sock_path = data_dir.join("ui.sock");
+                let _ = std::fs::remove_file(&sock_path);
+                if let Ok(listener) = std::os::unix::net::UnixListener::bind(&sock_path) {
+                    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+                    *ACTIVATION_RX.lock().unwrap() = Some(rx);
+                    std::thread::spawn(move || {
+                        for conn in listener.incoming() {
+                            if conn.is_ok() && tx.send(()).is_err() {
+                                break;
+                            }
+                        }
+                    });
+                }
+                true
+            }
+            Err(e) => {
+                if let Ok(storage) = rsxray_core::storage::Storage::new() {
+                    let _ = std::os::unix::net::UnixStream::connect(storage.data_dir().join("ui.sock"));
+                }
+                eprintln!("Cannot acquire RsXray UI lock: {e}");
+                false
+            }
         }
-        true
     }
 }
 

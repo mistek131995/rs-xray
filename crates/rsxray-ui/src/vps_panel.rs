@@ -55,6 +55,7 @@ pub enum VpsMessage {
     FormToggleBbr(bool),
     FormToggleFirewall(bool),
     FormToggleAddToClient(bool),
+    RetryDeploymentSave,
     SaveAndDeploy,
     SaveWithoutDeploy,
     DeployFinished(VpsServer, Result<(ServerInbound, VpsStatus, Option<String>), String>),
@@ -114,6 +115,8 @@ pub struct ClientConnectionPreview {
 }
 
 pub struct VpsPanelState {
+    pub deployment_unsaved: bool,
+    pub deployed_new_server: Option<Uuid>,
     pub selected_server_id: Option<Uuid>,
     pub show_wizard: bool,
     pub editing_server_id: Option<Uuid>,
@@ -157,6 +160,8 @@ impl Default for VpsPanelState {
     fn default() -> Self {
         Self {
             selected_server_id: None,
+            deployment_unsaved: false,
+            deployed_new_server: None,
             show_wizard: false,
             editing_server_id: None,
             show_add_inbound: false,
@@ -422,12 +427,35 @@ impl VpsPanelState {
         Some(svg_str.into_bytes())
     }
 
+    pub fn deployment_save_result(&mut self, saved: bool) {
+        self.deployment_unsaved = !saved;
+        if !saved { return; }
+        if let Some(id) = self.deployed_new_server.take() {
+            self.selected_server_id = Some(id);
+            self.show_wizard = false;
+            self.reset_ssh_form();
+        }
+        self.deploy_logs.clear();
+    }
+
     pub fn view<'a>(
         &'a self,
         servers: &'a [VpsServer],
         lang: Language,
     ) -> Element<'a, VpsMessage> {
         let ru = lang == Language::Russian;
+
+        if self.deployment_unsaved {
+            return container(column![
+                text(if ru {
+                    "Сервер настроен. Локальные данные ещё не сохранены."
+                } else {
+                    "Server deployed. Local changes have not been saved."
+                }),
+                button(text(if ru { "Повторить сохранение" } else { "Retry save" }))
+                    .on_press(VpsMessage::RetryDeploymentSave),
+            ].spacing(12)).padding(20).into();
+        }
 
         let make_busy_banner = |label_opt: Option<&'a str>| -> Element<'a, VpsMessage> {
             let label = label_opt.unwrap_or(if ru {
@@ -2092,4 +2120,25 @@ fn expand_tilde(path: &str) -> String {
         }
     }
     path.to_string()
+}
+
+#[test]
+fn retry_keeps_deployment_and_form_until_persisted() {
+    let id = Uuid::new_v4();
+    let mut panel = VpsPanelState {
+        deployed_new_server: Some(id), show_wizard: true,
+        form_password: "test".into(), deploy_logs: vec!["done".into()],
+        ..Default::default()
+    };
+    for _ in 0..2 {
+        panel.deployment_save_result(false);
+        assert!(panel.deployment_unsaved && panel.show_wizard);
+        assert_eq!(panel.deployed_new_server, Some(id));
+        assert_eq!(panel.form_password, "test");
+        assert_eq!(panel.deploy_logs.len(), 1);
+    }
+    panel.deployment_save_result(true);
+    assert!(!panel.deployment_unsaved && !panel.show_wizard);
+    assert!(panel.form_password.is_empty());
+    assert_eq!(panel.selected_server_id, Some(id));
 }

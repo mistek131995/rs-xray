@@ -7,91 +7,54 @@ use base64::engine::general_purpose::STANDARD;
 
 const DPAPI_PREFIX: &str = "dpapi:";
 
-/// Encrypts a secret string using Windows DPAPI (`CryptProtectData`), returning a `dpapi:`-prefixed string.
-pub fn protect_secret(plain: &str) -> String {
-    if plain.is_empty() || plain.starts_with(DPAPI_PREFIX) {
-        return plain.to_string();
-    }
+use anyhow::{Result, bail};
 
+pub fn protect_secret(plain: &str) -> Result<String> {
+    if plain.is_empty() {
+        return Ok(String::new());
+    }
     #[cfg(windows)]
-    {
-        if let Some(cipher) = dpapi_encrypt(plain.as_bytes()) {
-            return format!("{DPAPI_PREFIX}{}", STANDARD.encode(cipher));
-        }
+    if let Some(cipher) = dpapi_encrypt(plain.as_bytes()) {
+        return Ok(format!("{DPAPI_PREFIX}{}", STANDARD.encode(cipher)));
     }
-
-    plain.to_string()
+    bail!("Cannot protect SSH credentials with Windows DPAPI")
 }
 
-/// Decrypts a `dpapi:`-prefixed secret string, or returns plaintext as-is for backward compatibility.
-pub fn unprotect_secret(stored: &str) -> String {
-    let Some(b64) = stored.strip_prefix(DPAPI_PREFIX) else {
-        return stored.to_string();
+pub fn unprotect_secret(stored: &str) -> Result<String> {
+    let Some(_encoded) = stored.strip_prefix(DPAPI_PREFIX) else {
+        return Ok(stored.to_owned());
     };
-
     #[cfg(windows)]
-    {
-        if let Ok(bytes) = STANDARD.decode(b64) {
-            if let Some(plain) = dpapi_decrypt(&bytes) {
-                if let Ok(s) = String::from_utf8(plain) {
-                    return s;
-                }
-            }
-        }
+    if let Some(bytes) = dpapi_decrypt(&STANDARD.decode(_encoded)?) {
+        return Ok(String::from_utf8(bytes)?);
     }
-
-    let _ = b64;
-    String::new()
+    bail!("Cannot unlock SSH credentials with Windows DPAPI")
 }
 
-/// Encrypts all sensitive SSH credentials in a `VpsServer` slice before saving to disk.
-pub fn protect_vps_secrets(servers: &mut [VpsServer]) {
+pub(crate) fn map_secrets(
+    servers: &mut [VpsServer],
+    mut map: impl FnMut(uuid::Uuid, &'static str, &str) -> Result<String>,
+) -> Result<()> {
     for srv in servers {
         match &mut srv.auth {
-            SshAuth::Password { password } => {
-                *password = protect_secret(password);
-            }
+            SshAuth::Password { password } => *password = map(srv.id, "password", password)?,
             SshAuth::PrivateKey {
                 key_pem,
                 passphrase,
             } => {
-                *key_pem = protect_secret(key_pem);
+                *key_pem = map(srv.id, "pem", key_pem)?;
                 if let Some(p) = passphrase {
-                    *p = protect_secret(p);
+                    *p = map(srv.id, "passphrase", p)?;
                 }
             }
-            SshAuth::PrivateKeyPath { passphrase, .. } => {
-                if let Some(p) = passphrase {
-                    *p = protect_secret(p);
-                }
-            }
+            SshAuth::PrivateKeyPath {
+                passphrase: Some(p),
+                ..
+            } => *p = map(srv.id, "passphrase", p)?,
+            _ => {}
         }
     }
-}
-
-/// Decrypts all sensitive SSH credentials in a `VpsServer` slice after loading from disk.
-pub fn unprotect_vps_secrets(servers: &mut [VpsServer]) {
-    for srv in servers {
-        match &mut srv.auth {
-            SshAuth::Password { password } => {
-                *password = unprotect_secret(password);
-            }
-            SshAuth::PrivateKey {
-                key_pem,
-                passphrase,
-            } => {
-                *key_pem = unprotect_secret(key_pem);
-                if let Some(p) = passphrase {
-                    *p = unprotect_secret(p);
-                }
-            }
-            SshAuth::PrivateKeyPath { passphrase, .. } => {
-                if let Some(p) = passphrase {
-                    *p = unprotect_secret(p);
-                }
-            }
-        }
-    }
+    Ok(())
 }
 
 #[cfg(windows)]
@@ -158,7 +121,8 @@ fn dpapi_encrypt(data: &[u8]) -> Option<Vec<u8>> {
         return None;
     }
 
-    let result = unsafe { std::slice::from_raw_parts(output.pb_data, output.cb_data as usize) }.to_vec();
+    let result =
+        unsafe { std::slice::from_raw_parts(output.pb_data, output.cb_data as usize) }.to_vec();
     unsafe {
         LocalFree(output.pb_data as *mut std::ffi::c_void);
     }
@@ -192,7 +156,8 @@ fn dpapi_decrypt(data: &[u8]) -> Option<Vec<u8>> {
         return None;
     }
 
-    let result = unsafe { std::slice::from_raw_parts(output.pb_data, output.cb_data as usize) }.to_vec();
+    let result =
+        unsafe { std::slice::from_raw_parts(output.pb_data, output.cb_data as usize) }.to_vec();
     unsafe {
         LocalFree(output.pb_data as *mut std::ffi::c_void);
     }
@@ -204,14 +169,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn no_plaintext_fallback() {
+        assert!(unprotect_secret("dpapi:invalid!").is_err());
+        #[cfg(not(windows))]
+        assert!(protect_secret("password").is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn dpapi_roundtrip_works() {
         let secret = "super-secret-ssh-pass-123!";
-        let protected = protect_secret(secret);
+        let protected = protect_secret(secret).unwrap();
         if cfg!(windows) {
             assert!(protected.starts_with(DPAPI_PREFIX));
             assert_ne!(protected, secret);
         }
-        assert_eq!(unprotect_secret(&protected), secret);
-        assert_eq!(unprotect_secret("legacy-plaintext"), "legacy-plaintext");
+        assert_eq!(unprotect_secret(&protected).unwrap(), secret);
+        assert_eq!(
+            unprotect_secret("legacy-plaintext").unwrap(),
+            "legacy-plaintext"
+        );
     }
 }

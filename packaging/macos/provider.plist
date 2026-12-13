@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+    <key>CFBundleIdentifier</key><string>com.rsxray.RsXray.PacketTunnel</string>
+    <key>CFBundlePackageType</key><string>SYSX</string>
+    <key>CFBundleExecutable</key><string>PacketTunnel</string>
+    <key>CFBundleName</key><string>RsXray Packet Tunnel</string>
+    <key>CFBundleVersion</key><string>@VERSION@</string>
+    <key>CFBundleShortVersionString</key><string>@VERSION@</string>
+    <key>NSSystemExtensionUsageDescription</key><string>Route IP packets through your selected RsXray profile in TUN mode.</string>
+    <key>NetworkExtension</key>
+    <dict>
+        <key>NEMachServiceName</key><string>@TEAM@.com.rsxray.RsXray.shared.tunnel</string>
+        <key>NEProviderClasses</key>
+        <dict><key>com.apple.networkextension.packet-tunnel</key><string>PacketTunnel</string></dict>
+    </dict>
+</dict></plist>

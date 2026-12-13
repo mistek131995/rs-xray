@@ -6,7 +6,7 @@ on:
       - "v*"
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build-windows:
@@ -33,10 +33,10 @@ jobs:
           }
 
       - name: Run unit tests
-        run: cargo test --workspace
+        run: cargo test --locked --workspace
 
       - name: Build release binaries
-        run: cargo build --release --workspace
+        run: cargo build --locked --release --workspace
 
       - name: Package release archive
         shell: pwsh
@@ -45,12 +45,93 @@ jobs:
           $hash = (Get-FileHash "rsxray-windows-x64.zip" -Algorithm SHA256).Hash.ToLower()
           "$hash  rsxray-windows-x64.zip" | Out-File -FilePath "rsxray-windows-x64.zip.sha256" -Encoding ascii
 
-      - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
+      - uses: actions/upload-artifact@v4
         with:
-          generate_release_notes: true
-          files: |
+          name: windows-release
+          path: |
             rsxray-windows-x64.zip
             rsxray-windows-x64.zip.sha256
             target/release/rsxray.exe
             target/release/rsxray-service.exe
+          if-no-files-found: error
+
+  build-macos:
+    if: vars.MACOS_RELEASE == 'proxy' || vars.MACOS_RELEASE == 'tun'
+    environment: macos-release
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            arch: arm64
+          - runner: macos-15-intel
+            arch: x86_64
+    runs-on: ${{ matrix.runner }}
+    env:
+      MACOS_RELEASE: ${{ vars.MACOS_RELEASE }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Verify tag, architecture, tests and build
+        run: |
+          test "$(uname -m)" = "${{ matrix.arch }}"
+          version=$(cargo metadata --locked --no-deps --format-version 1 | jq -er '.packages[] | select(.name == "rsxray-ui") | .version')
+          test "$GITHUB_REF_NAME" = "v$version"
+          if [[ "$MACOS_RELEASE" == tun ]]; then
+            bash packaging/macos/build-provider.sh
+            cargo test --locked --features macos-tun -p rsxray-core -p rsxray-ui
+            cargo build --release --locked --features macos-tun -p rsxray-ui
+          else
+            cargo test --locked -p rsxray-core -p rsxray-ui
+            cargo build --release --locked -p rsxray-ui
+          fi
+      - name: Sign and notarize
+        env:
+          SIGN_IDENTITY: ${{ secrets.SIGN_IDENTITY }}
+          TEAM_ID: ${{ secrets.TEAM_ID }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          NOTARY_PASSWORD: ${{ secrets.NOTARY_PASSWORD }}
+          P12_BASE64: ${{ secrets.P12_BASE64 }}
+          P12_PASSWORD: ${{ secrets.P12_PASSWORD }}
+          HOST_PROFILE_BASE64: ${{ secrets.HOST_PROFILE_BASE64 }}
+          PROVIDER_PROFILE_BASE64: ${{ secrets.PROVIDER_PROFILE_BASE64 }}
+        run: bash packaging/macos/sign-release.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-release-${{ matrix.arch }}
+          path: dist/rsxray-macos-*
+          if-no-files-found: error
+
+  publish:
+    needs: [build-windows, build-macos]
+    if: >-
+      !cancelled() && needs.build-windows.result == 'success' &&
+      (needs.build-macos.result == 'success' || needs.build-macos.result == 'skipped')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+          path: release
+      - name: Verify checksums
+        working-directory: release
+        run: |
+          test -f rsxray-windows-x64.zip.sha256
+          if [[ "${{ needs.build-macos.result }}" == success ]]; then
+            test -f rsxray-macos-arm64.dmg.sha256
+            test -f rsxray-macos-x64.dmg.sha256
+          fi
+          sha256sum --check *.sha256
+      - uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: |
+            release/rsxray-*
+            release/**/rsxray*.exe

@@ -3,6 +3,9 @@ pub mod connection;
 pub mod models;
 pub mod parser;
 pub mod routing_lists;
+#[cfg(target_os = "macos")]
+pub mod macos;
+pub mod platform;
 pub mod service_client;
 pub mod storage;
 pub mod sysproxy;

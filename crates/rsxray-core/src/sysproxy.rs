@@ -1,7 +1,11 @@
+#[cfg(not(target_os = "macos"))]
 use anyhow::Result;
+#[cfg(any(windows, test))]
 use serde::{Deserialize, Serialize};
+#[cfg(not(target_os = "macos"))]
 use std::path::Path;
 
+#[cfg(any(windows, test))]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 struct Settings {
     enabled: Option<u32>,
@@ -9,6 +13,7 @@ struct Settings {
     exclusions: Option<String>,
 }
 
+#[cfg(any(windows, test))]
 impl Settings {
     fn local(port: u16) -> Self {
         Self {
@@ -19,12 +24,14 @@ impl Settings {
     }
 }
 
+#[cfg(any(windows, test))]
 #[derive(Serialize, Deserialize)]
 struct Snapshot {
     before: Settings,
     port: u16,
 }
 
+#[cfg(any(windows, test))]
 impl Snapshot {
     // Also tolerate a partially completed apply/restore after an interrupted write.
     fn restored(&self, mut current: Settings) -> Settings {
@@ -135,11 +142,14 @@ mod windows {
 #[cfg(windows)]
 pub(crate) use windows::{enable, restore};
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+pub(crate) use crate::macos::{enable, restore};
+
+#[cfg(not(any(windows, target_os = "macos")))]
 pub(crate) fn enable(_: &Path, _: u16) -> Result<()> {
-    Ok(())
+    anyhow::bail!("System proxy is unavailable on this platform")
 }
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 pub(crate) fn restore(_: &Path) -> Result<()> {
     Ok(())
 }

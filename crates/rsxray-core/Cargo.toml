@@ -3,6 +3,12 @@ name = "rsxray-core"
 version.workspace = true
 edition.workspace = true
 
+[features]
+macos-tun = []
+
+[build-dependencies]
+cc = "1"
+
 [dependencies]
 semver = { version = "1", features = ["serde"] }
 tokio = { workspace = true }
@@ -30,6 +36,11 @@ russh = { version = "0.66", default-features = false, features = [
     "key-encryption",
     "hash-sha1",
 ] }
+sha2 = "0.11"
+tempfile = "3"
 
 [target.'cfg(windows)'.dependencies]
 winreg = "0.55"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+security-framework = "3"

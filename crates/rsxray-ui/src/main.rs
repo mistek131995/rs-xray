@@ -26,6 +26,7 @@ use rsxray_core::routing_lists::{
     ALLOW_DOMAINS_PRESETS, AllowDomainsStats, RoutingManager, RoutingSnapshot,
     normalize_custom_rule,
 };
+use rsxray_core::platform::MODES;
 use rsxray_core::service_client::{
     install_service_elevated, is_service_running,
     uninstall_service_elevated,
@@ -76,12 +77,44 @@ fn load_tray_icon(active: bool) -> Option<tray_icon::Icon> {
 
 const APP_TITLE: &str = "RsXray — Universal VPN Client";
 
+fn select_mode(settings: &mut rsxray_core::models::AppSettings, busy: bool, mode: ConnectionMode) -> bool {
+    if busy || !MODES.contains(&mode) {
+        return false;
+    }
+    settings.connection_mode = mode;
+    settings.enable_system_proxy = mode == ConnectionMode::SystemProxy;
+    settings.enable_tun = mode == ConnectionMode::Tun;
+    true
+}
+
+#[test]
+fn pending_connection_keeps_requested_mode_and_flags() {
+    let mut settings = rsxray_core::models::AppSettings::default();
+    assert!(select_mode(&mut settings, false, ConnectionMode::LocalOnly));
+    for &mode in MODES {
+        assert!(!select_mode(&mut settings, true, mode));
+        assert_eq!(settings.connection_mode, ConnectionMode::LocalOnly);
+        assert!(!settings.enable_tun && !settings.enable_system_proxy);
+    }
+}
+
+fn unsupported_mode(lang: Language) -> &'static str {
+    match lang {
+        Language::Russian => "Режим недоступен. Выберите «Только локально».",
+        Language::English => "Mode unavailable. Select local ports only.",
+    }
+}
+
 fn main() -> iced::Result {
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new(connection::WORKER_ARG)) {
+        #[cfg(target_os = "macos")]
+        rsxray_core::macos::worker_main();
+        #[cfg(not(target_os = "macos"))]
         if let Err(err) = connection::run_worker() {
             eprintln!("[RsXray] {err:#}");
             std::process::exit(1);
         }
+        #[cfg(not(target_os = "macos"))]
         return Ok(());
     }
     if !single_instance::acquire_or_focus_existing(APP_TITLE) {
@@ -135,7 +168,7 @@ struct App {
     remote_releases: Vec<RemoteCoreRelease>,
     is_fetching_releases: bool,
     downloading_release_idx: Option<usize>,
-    is_connected: bool,
+    active_mode: Option<ConnectionMode>,
     is_busy: bool,
     quitting: bool,
     connected_at: Option<Instant>,
@@ -159,6 +192,8 @@ struct App {
     custom_rule_input: String,
     service_running: bool,
     is_service_busy: bool,
+    #[cfg(target_os = "macos")]
+    macos_network_name: String,
 }
 
 #[derive(Debug, Clone)]
@@ -167,7 +202,7 @@ enum Message {
     SwitchTab(Tab),
     ToggleConnect,
     Reconnect,
-    ConnectFinished(Result<(), String>),
+    ConnectFinished(Result<ConnectionMode, String>),
     DisconnectFinished(Result<(), String>),
     SelectNode(Uuid),
     DeleteNode(Uuid),
@@ -211,11 +246,21 @@ enum Message {
     StatsResult(Option<(u64, u64)>),
     LogLine(String),
     CopyLogs,
+    CopyEndpoint(u16),
+    WindowOpened,
     ClearLogs,
     WindowCloseRequested(iced::window::Id),
     WindowActionRestore(Option<iced::window::Id>),
     TrayClicked(TrayIconEvent),
     TrayMenuClicked(MenuEvent),
+    #[cfg(target_os = "macos")]
+    RetryRecovery,
+    #[cfg(target_os = "macos")]
+    RefreshMacosNetwork,
+    #[cfg(target_os = "macos")]
+    MacosNetworkUpdated(String),
+    #[cfg(not(windows))]
+    RestoreOldestWindow,
     QuitApp,
     Vps(VpsMessage),
 }
@@ -223,10 +268,19 @@ enum Message {
 impl App {
     fn new() -> (Self, Task<Message>) {
         let storage = Arc::new(Storage::new().expect("Failed to initialize storage"));
-        let data = storage.load().unwrap_or_default();
+        let (recovery, data) = storage.load_for_startup();
+        let data = data.unwrap_or_else(|err| {
+            let recovery_error = recovery.as_ref().err()
+                .map(|e| format!("\nNetwork recovery / Восстановление сети: {e:#}"))
+                .unwrap_or_default();
+            // Continuing with an empty state could overwrite locked credentials.
+            rfd::MessageDialog::new().set_title(APP_TITLE)
+                .set_description(format!("Cannot load state.json / Ошибка чтения state.json: {err:#}{recovery_error}"))
+                .set_level(rfd::MessageLevel::Error).show();
+            std::process::exit(1);
+        });
         let core_manager = Arc::new(Mutex::new(CoreManager::new(storage.data_dir())));
-        let recovery = ConnectionManager::recover(storage.data_dir());
-        let is_elevated = TunManager::is_elevated();
+        let is_elevated = cfg!(windows) && TunManager::is_elevated();
         let installed_cores = {
             let mgr = core_manager.blocking_lock();
             mgr.list_installed_versions().unwrap_or_default()
@@ -237,7 +291,11 @@ impl App {
         let initial_status = initial_tr.status_ready.to_string();
         let initial_log = initial_tr.log_initialized.to_string();
 
-        let tray_state = Self::create_tray(data.settings.language);
+        let tray_state = if cfg!(target_os = "macos") {
+            None // AppKit needs a running event loop before creating a status item.
+        } else {
+            Self::create_tray(data.settings.language)
+        };
 
         let routing = RoutingManager::new(storage.data_dir());
 
@@ -253,7 +311,7 @@ impl App {
             remote_releases: Vec::new(),
             is_fetching_releases: false,
             downloading_release_idx: None,
-            is_connected: false,
+            active_mode: None,
             is_busy: false,
             quitting: false,
             connected_at: None,
@@ -277,6 +335,8 @@ impl App {
             custom_rule_input: String::new(),
             service_running: false,
             is_service_busy: false,
+            #[cfg(target_os = "macos")]
+            macos_network_name: String::new(),
         };
 
         let routes = app.prepare_routing(false);
@@ -284,6 +344,9 @@ impl App {
         if let Err(err) = recovery {
             app.status_message = format!("{}: {err:#}", initial_tr.status_error_prefix);
             app.push_log(app.status_message.clone());
+        }
+        if !MODES.contains(&app.data.settings.connection_mode) {
+            app.status_message = unsupported_mode(app.data.settings.language).into();
         }
         if app.data.settings.active_core_version.is_none() {
             if let Some(first) = app.installed_cores.first() {
@@ -296,7 +359,27 @@ impl App {
             Task::batch([
                 routes,
                 check_updates,
-                Task::perform(is_service_running(), Message::ServiceStatusChecked),
+                if cfg!(windows) {
+                    Task::perform(is_service_running(), Message::ServiceStatusChecked)
+                } else {
+                    #[cfg(target_os = "macos")]
+                    {
+                        if app.data.settings.connection_mode == ConnectionMode::SystemProxy {
+                            Task::perform(
+                                async {
+                                    tokio::task::spawn_blocking(rsxray_core::macos::primary_name)
+                                        .await
+                                        .unwrap_or_default()
+                                },
+                                Message::MacosNetworkUpdated,
+                            )
+                        } else {
+                            Task::none()
+                        }
+                    }
+                    #[cfg(not(target_os = "macos"))]
+                    Task::none()
+                },
             ]),
         )
     }
@@ -333,7 +416,7 @@ impl App {
 
     fn update_tray_icon(&self) {
         if let Some(ts) = &self.tray_state {
-            if let Some(icon) = load_tray_icon(self.is_connected) {
+            if let Some(icon) = load_tray_icon(self.active_mode.is_some()) {
                 let _ = ts.tray.set_icon(Some(icon));
             }
         }
@@ -343,8 +426,14 @@ impl App {
         Theme::Dark
     }
 
-    fn save_data(&self) {
-        let _ = self.storage.save(&self.data);
+    fn save_data(&self) -> bool {
+        if let Err(err) = self.storage.save(&self.data) {
+            rfd::MessageDialog::new().set_title(APP_TITLE)
+                .set_description(format!("Changes not saved / Изменения не сохранены: {err:#}"))
+                .set_level(rfd::MessageLevel::Error).show();
+            return false;
+        }
+        true
     }
 
     fn push_log(&mut self, msg: impl Into<String>) {
@@ -382,7 +471,7 @@ impl App {
             self.connect_after_routing = true;
             return Task::none();
         }
-        if std::mem::take(&mut self.connect_after_routing) || self.is_connected {
+        if std::mem::take(&mut self.connect_after_routing) || self.active_mode.is_some() {
             return self.start_connection_task();
         }
         Task::none()
@@ -390,6 +479,10 @@ impl App {
 
     fn start_connection_task(&mut self) -> Task<Message> {
         let s = i18n::tr(self.data.settings.language);
+        if !MODES.contains(&self.data.settings.connection_mode) {
+            self.status_message = unsupported_mode(self.data.settings.language).into();
+            return Task::none();
+        }
         let Some(node_id) = self.data.settings.active_node_id else {
             self.status_message = s.status_select_server_first.to_string();
             return Task::none();
@@ -413,7 +506,7 @@ impl App {
             return Task::none();
         };
 
-        if self.data.settings.connection_mode == ConnectionMode::Tun
+        if cfg!(windows) && self.data.settings.connection_mode == ConnectionMode::Tun
             && !self.is_elevated
             && !self.service_running
         {
@@ -433,7 +526,7 @@ impl App {
             return Task::none();
         }
         self.is_busy = true;
-        self.status_message = if self.is_connected {
+        self.status_message = if self.active_mode.is_some() {
             s.status_reconnecting.to_string()
         } else {
             format!("{} {}...", s.status_connecting, node.name)
@@ -444,9 +537,11 @@ impl App {
         let use_service = self.service_running && !self.is_elevated;
         Task::perform(
             async move {
+                let mode = settings.connection_mode;
                 connection.lock().await
                     .connect(node, settings, core, use_service, logs, snapshot)
                     .await
+                    .map(|()| mode)
                     .map_err(|e| format!("{e:#}"))
             },
             Message::ConnectFinished,
@@ -500,7 +595,12 @@ impl App {
                 if self.is_busy {
                     return Task::none();
                 }
-                if self.is_connected {
+                #[cfg(target_os = "macos")]
+        if self.data.settings.connection_mode == ConnectionMode::SystemProxy {
+            subs.push(iced::time::every(Duration::from_secs(3)).map(|_| Message::RefreshMacosNetwork));
+        }
+
+        if self.active_mode.is_some() {
                     return self.stop_connection_task();
                 }
                 if std::mem::take(&mut self.connect_after_routing) {
@@ -523,8 +623,8 @@ impl App {
                     return self.stop_connection_task();
                 }
                 match res {
-                    Ok(()) => {
-                        self.is_connected = true;
+                    Ok(mode) => {
+                        self.active_mode = Some(mode);
                         self.connected_at = Some(Instant::now());
                         self.last_stats = (0, 0);
                         self.speed_bps = (0, 0);
@@ -539,7 +639,7 @@ impl App {
                     }
                     Err(err) => {
                         self.connect_after_routing = false;
-                        self.is_connected = false;
+                        self.active_mode = None;
                         self.connected_at = None;
                         self.status_message = format!("{}: {err}", s.status_error_prefix);
                         self.push_log(format!("[RsXray] {}: {err}", s.status_error_prefix));
@@ -552,10 +652,12 @@ impl App {
                 self.connect_after_routing = false;
                 let s = i18n::tr(self.data.settings.language);
                 self.is_busy = false;
-                self.is_connected = false;
+                self.active_mode = None;
                 self.connected_at = None;
                 self.speed_bps = (0, 0);
                 self.url_latency_ms = None;
+                #[cfg(target_os = "macos")]
+                if res.is_err() { self.quitting = false; }
                 self.status_message = match res {
                     Ok(()) => s.status_disconnected_msg.to_string(),
                     Err(err) => format!("{}: {err}", s.status_error_prefix),
@@ -571,7 +673,7 @@ impl App {
                 let changed = self.data.settings.active_node_id != Some(id);
                 self.data.settings.active_node_id = Some(id);
                 self.save_data();
-                if changed && self.is_connected {
+                if changed && self.active_mode.is_some() {
                     return self.update(Message::Reconnect);
                 }
                 Task::none()
@@ -623,7 +725,7 @@ impl App {
                 Task::none()
             }
             Message::RunUrlTest => {
-                if !self.is_connected {
+                if self.active_mode.is_none() {
                     return Task::none();
                 }
                 let socks_port = self.data.settings.socks_port;
@@ -633,7 +735,7 @@ impl App {
                 )
             }
             Message::UrlTestResult(ms) => {
-                if !self.is_connected || self.is_busy {
+                if self.active_mode.is_none() || self.is_busy {
                     return Task::none();
                 }
                 let s = i18n::tr(self.data.settings.language);
@@ -928,18 +1030,22 @@ impl App {
                 Task::none()
             }
             Message::SelectConnectionMode(mode) => {
+                if !select_mode(&mut self.data.settings, self.is_busy, mode) {
+                    return Task::none();
+                }
                 let s = i18n::tr(self.data.settings.language);
-                self.data.settings.connection_mode = mode;
-                self.data.settings.enable_system_proxy = mode == ConnectionMode::SystemProxy;
-                self.data.settings.enable_tun = mode == ConnectionMode::Tun;
                 self.save_data();
 
-                if mode == ConnectionMode::Tun && !self.is_elevated && !self.service_running {
+                if cfg!(windows) && mode == ConnectionMode::Tun && !self.is_elevated && !self.service_running {
                     self.status_message = s.status_tun_requires_admin.to_string();
                     return Task::perform(is_service_running(), Message::ServiceStatusChecked);
                 }
-                if self.is_connected {
+                if self.active_mode.is_some() {
                     return self.update(Message::Reconnect);
+                }
+                #[cfg(target_os = "macos")]
+                if mode == ConnectionMode::SystemProxy {
+                    return self.update(Message::RefreshMacosNetwork);
                 }
                 Task::none()
             }
@@ -964,7 +1070,7 @@ impl App {
                 )
             }
             Message::UninstallService => {
-                if self.is_service_busy || self.is_connected || self.is_busy {
+                if self.is_service_busy || self.active_mode.is_some() || self.is_busy {
                     return Task::none();
                 }
                 self.is_service_busy = true;
@@ -1025,7 +1131,7 @@ impl App {
                 self.data.settings.active_core_version = Some(ver.clone());
                 self.save_data();
                 self.status_message = format!("{}: {ver}", s.status_switched_core);
-                if changed && self.is_connected {
+                if changed && self.active_mode.is_some() {
                     return self.update(Message::Reconnect);
                 }
                 Task::none()
@@ -1117,7 +1223,7 @@ impl App {
                 Task::none()
             }
             Message::TelemetryTick => {
-                if !self.is_connected || self.is_busy {
+                if self.active_mode.is_none() || self.is_busy {
                     return Task::none();
                 }
                 let status = match self.connection.try_lock() {
@@ -1152,7 +1258,7 @@ impl App {
                 Task::none()
             }
             Message::StatsResult(Some((up, down))) => {
-                if !self.is_connected || self.is_busy {
+                if self.active_mode.is_none() || self.is_busy {
                     return Task::none();
                 }
                 let d_up = up.saturating_sub(self.last_stats.0) / 2;
@@ -1175,6 +1281,13 @@ impl App {
                 }
                 Task::none()
             }
+            Message::WindowOpened => {
+                if self.tray_state.is_none() {
+                    self.tray_state = Self::create_tray(self.data.settings.language);
+                }
+                Task::none()
+            }
+            Message::CopyEndpoint(port) => iced::clipboard::write(format!("127.0.0.1:{port}")),
             Message::CopyLogs => {
                 let s = i18n::tr(self.data.settings.language);
                 let joined = self.logs.join("\n");
@@ -1191,13 +1304,18 @@ impl App {
             }
             Message::WindowCloseRequested(id) => {
                 if self.tray_state.is_some() {
-                    iced::window::set_mode(id, iced::window::Mode::Hidden)
+                    if cfg!(target_os = "macos") {
+                        iced::window::minimize(id, true)
+                    } else {
+                        iced::window::set_mode(id, iced::window::Mode::Hidden)
+                    }
                 } else {
                     self.update(Message::QuitApp)
                 }
             }
             Message::WindowActionRestore(Some(id)) => Task::batch([
                 iced::window::set_mode(id, iced::window::Mode::Windowed),
+                iced::window::minimize(id, false),
                 iced::window::gain_focus(id),
             ]),
             Message::WindowActionRestore(None) => Task::none(),
@@ -1221,7 +1339,53 @@ impl App {
                 }
                 Task::none()
             }
+            #[cfg(target_os = "macos")]
+            Message::RetryRecovery => {
+                let connection = self.connection.clone();
+                let storage = self.storage.clone();
+                self.is_busy = true;
+                self.quitting = false;
+                Task::perform(async move {
+                    connection.lock().await.disconnect().await.map_err(|e| e.to_string())?;
+                    ConnectionManager::recover(storage.data_dir()).map_err(|e| e.to_string())
+                }, Message::DisconnectFinished)
+            }
+            #[cfg(target_os = "macos")]
+            Message::RefreshMacosNetwork => Task::perform(
+                async {
+                    tokio::task::spawn_blocking(rsxray_core::macos::primary_name)
+                        .await
+                        .unwrap_or_default()
+                },
+                Message::MacosNetworkUpdated,
+            ),
+            #[cfg(target_os = "macos")]
+            Message::MacosNetworkUpdated(name) => {
+                self.macos_network_name = name;
+                Task::none()
+            }
+            #[cfg(not(windows))]
+            Message::RestoreOldestWindow => iced::window::oldest().map(Message::WindowActionRestore),
             Message::QuitApp => {
+                if self.vps_panel.deployment_unsaved {
+                    if self.storage.save(&self.data).is_err() {
+                        let question = if self.data.settings.language == Language::Russian {
+                            "Сервер настроен, но данные не сохранены. Выйти без сохранения?"
+                        } else {
+                            "Server deployed, but changes are unsaved. Quit without saving?"
+                        };
+                        let answer = rfd::MessageDialog::new().set_title(APP_TITLE)
+                            .set_level(rfd::MessageLevel::Warning)
+                            .set_buttons(rfd::MessageButtons::YesNo)
+                            .set_description(question).show();
+                        if answer != rfd::MessageDialogResult::Yes {
+                            self.tab = Tab::VpsPanel;
+                            return Task::none();
+                        }
+                    } else {
+                        self.vps_panel.deployment_save_result(true);
+                    }
+                }
                 self.quitting = true;
                 if self.is_busy {
                     // Finish the in-flight command before closing the session pipe.
@@ -1232,6 +1396,20 @@ impl App {
             }
             Message::Vps(vps_msg) => self.handle_vps_message(vps_msg),
         }
+    }
+
+    fn save_deployment(&mut self) -> Task<Message> {
+        let saved = self.save_data();
+        self.vps_panel.deployment_save_result(saved);
+        let lang = self.data.settings.language;
+        self.status_message = if saved {
+            i18n::tr(lang).vps_deployed.to_owned()
+        } else if lang == Language::Russian {
+            "Сервер настроен. Повторите сохранение в панели VPS.".into()
+        } else {
+            "Server deployed. Retry saving in the VPS panel.".into()
+        };
+        Task::none()
     }
 
     fn handle_vps_message(&mut self, msg: VpsMessage) -> Task<Message> {
@@ -1270,7 +1448,22 @@ impl App {
             }
             VpsMessage::EditServer(id) => {
                 if let Some(srv) = self.data.vps_servers.iter().find(|v| v.id == id).cloned() {
-                    self.vps_panel.load_server_into_form(&srv);
+                    let mut srv = srv;
+                    match srv.ssh_auth() {
+                        Ok(auth) => {
+                            srv.auth = auth;
+                            self.vps_panel.load_server_into_form(&srv);
+                        }
+                        Err(err) => {
+                            let msg = format!("{}: {err}", s.status_error_prefix);
+                            self.status_message = msg.clone();
+                            rfd::MessageDialog::new()
+                                .set_title(APP_TITLE)
+                                .set_description(msg)
+                                .set_level(rfd::MessageLevel::Error)
+                                .show();
+                        }
+                    }
                 }
                 Task::none()
             }
@@ -1385,6 +1578,11 @@ impl App {
                 self.vps_panel.form_add_to_client = v;
                 Task::none()
             }
+            VpsMessage::RetryDeploymentSave => {
+                if self.vps_panel.deployment_unsaved { self.save_deployment() } else { Task::none() }
+            }
+            VpsMessage::SaveAndDeploy | VpsMessage::DeployOnExisting(_) | VpsMessage::SaveWithoutDeploy
+                if self.vps_panel.deployment_unsaved => Task::none(),
             VpsMessage::SaveAndDeploy => {
                 let srv = match self.vps_panel.build_server_from_form(ru) {
                     Ok(v) => v,
@@ -1426,6 +1624,7 @@ impl App {
                 };
                 let srv_id = form_srv.id;
                 if let Some(existing) = self.data.vps_servers.iter_mut().find(|v| v.id == srv_id) {
+                    let original = existing.clone();
                     let old_host = existing.host.clone();
                     let old_port = existing.port;
                     let old_user = existing.username.clone();
@@ -1441,7 +1640,12 @@ impl App {
                     tokio::spawn(async move {
                         invalidate_pooled_session(&old_host, old_port, &old_user).await;
                     });
-                    let _ = self.storage.save(&self.data);
+                    if !self.save_data() {
+                        if let Some(server) = self.data.vps_servers.iter_mut().find(|v| v.id == srv_id) {
+                            *server = original;
+                        }
+                        return Task::none();
+                    }
                     self.vps_panel.editing_server_id = None;
                     self.vps_panel.show_wizard = false;
                     self.status_message = s.vps_saved.to_string();
@@ -1449,7 +1653,7 @@ impl App {
                 }
 
                 self.data.vps_servers.push(form_srv);
-                let _ = self.storage.save(&self.data);
+                if !self.save_data() { self.data.vps_servers.pop(); return Task::none(); }
                 self.vps_panel.selected_server_id = Some(srv_id);
                 self.vps_panel.show_wizard = false;
                 self.vps_panel.reset_ssh_form();
@@ -1474,11 +1678,8 @@ impl App {
                         }
                         srv.inbounds.push(inbound);
                         self.data.vps_servers.push(srv);
-                        let _ = self.storage.save(&self.data);
-                        self.vps_panel.selected_server_id = Some(srv_id);
-                        self.vps_panel.show_wizard = false;
-                        self.vps_panel.reset_ssh_form();
-                        self.status_message = s.vps_deployed.to_string();
+                        self.vps_panel.deployed_new_server = Some(srv_id);
+                        return self.save_deployment();
                     }
                     Err(err) => {
                         self.status_message = format!("{}: {err}", s.vps_deploy_failed);
@@ -1539,9 +1740,7 @@ impl App {
                             }
                             srv.inbounds.push(inbound);
                         }
-                        let _ = self.storage.save(&self.data);
-                        self.vps_panel.deploy_logs.clear();
-                        self.status_message = s.vps_deployed.to_string();
+                        return self.save_deployment();
                     }
                     Err(err) => {
                         if err.contains("HOST_KEY_MISMATCH:") {
@@ -1596,7 +1795,7 @@ impl App {
                         {
                             srv.inbounds.push(inbound);
                         }
-                        let _ = self.storage.save(&self.data);
+                        self.save_data();
                         self.vps_panel.show_add_inbound = false;
                         self.status_message = s.vps_inbound_created.to_string();
                         return self.handle_vps_message(VpsMessage::RefreshStatus(srv_id));
@@ -1651,7 +1850,7 @@ impl App {
                         {
                             srv.inbounds = updated_inbounds;
                         }
-                        let _ = self.storage.save(&self.data);
+                        self.save_data();
                         self.vps_panel.show_add_inbound = false;
                         self.vps_panel.editing_inbound_id = None;
                         self.status_message = s.vps_inbound_updated.to_string();
@@ -1719,7 +1918,7 @@ impl App {
                             srv.os_info = status.os_name.clone();
                             srv.last_status = Some(status);
                         }
-                        let _ = self.storage.save(&self.data);
+                        self.save_data();
                         self.status_message = s.vps_upgraded.to_string();
                         if traffic == TrafficOutcome::ApiUnavailable {
                             self.status_message.push_str(" · ");
@@ -1746,7 +1945,7 @@ impl App {
                         }
                         self.vps_panel.remote_logs = None;
                         self.vps_panel.connection_preview = None;
-                        let _ = self.storage.save(&self.data);
+                        self.save_data();
                         self.status_message = if ru {
                             "Xray-core удалён с сервера"
                         } else {
@@ -1786,7 +1985,7 @@ impl App {
                             self.vps_panel.selected_server_id =
                                 self.data.vps_servers.first().map(|v| v.id);
                         }
-                        let _ = self.storage.save(&self.data);
+                        self.save_data();
                         self.status_message = s.vps_deleted.to_string();
                         Task::none()
                     }
@@ -1884,7 +2083,7 @@ impl App {
                                 srv.inbounds = remote_inbounds;
                             }
                         }
-                        let _ = self.storage.save(&self.data);
+                        self.save_data();
                         self.status_message = s.vps_status_updated.to_string();
                     }
                     Err(err) => {
@@ -1911,7 +2110,7 @@ impl App {
                     });
                 }
                 self.vps_panel.host_key_mismatch = None;
-                let _ = self.storage.save(&self.data);
+                self.save_data();
                 self.handle_vps_message(VpsMessage::RefreshStatus(srv_id))
             }
             VpsMessage::ControlService(srv_id, action) => {
@@ -2105,7 +2304,7 @@ impl App {
                         {
                             srv.inbounds = updated_inbounds;
                         }
-                        let _ = self.storage.save(&self.data);
+                        self.save_data();
                         self.status_message = s.vps_config_synced.to_string();
                         return self.handle_vps_message(VpsMessage::RefreshStatus(srv_id));
                     }
@@ -2161,7 +2360,7 @@ impl App {
                     self.status_message = s.vps_client_exists.to_string();
                 } else {
                     self.data.nodes.push(node);
-                    let _ = self.storage.save(&self.data);
+                    self.save_data();
                     self.status_message = s.vps_client_added.to_string();
                 }
                 Task::none()
@@ -2217,13 +2416,49 @@ impl App {
             ))
         }
 
+        #[cfg(not(windows))]
+        fn build_activation_stream(
+        ) -> std::pin::Pin<Box<dyn iced::futures::Stream<Item = Message> + Send>> {
+            Box::pin(iced::stream::channel(
+                16,
+                |mut output: iced::futures::channel::mpsc::Sender<Message>| async move {
+                    if let Some(mut rx) = single_instance::take_activation_rx() {
+                        while rx.recv().await.is_some() {
+                            let _ = output.try_send(Message::RestoreOldestWindow);
+                        }
+                    }
+                    std::future::pending::<()>().await;
+                },
+            ))
+        }
+
         let mut subs = vec![
             Subscription::run_with(LogRxHandle(self.log_rx.clone()), build_log_stream),
             Subscription::run(build_tray_stream),
+            #[cfg(not(windows))]
+            Subscription::run(build_activation_stream),
+            iced::window::open_events().map(|_| Message::WindowOpened),
             iced::window::close_requests().map(Message::WindowCloseRequested),
         ];
 
-        if self.is_connected {
+        #[cfg(target_os = "macos")]
+        subs.push(iced::event::listen_with(|event, _, _| {
+            if let iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
+                key: iced::keyboard::Key::Character(key), modifiers, ..
+            }) = event {
+                if modifiers.command() && key.eq_ignore_ascii_case("q") {
+                    return Some(Message::QuitApp);
+                }
+            }
+            None
+        }));
+
+        #[cfg(target_os = "macos")]
+        if self.data.settings.connection_mode == ConnectionMode::SystemProxy {
+            subs.push(iced::time::every(Duration::from_secs(3)).map(|_| Message::RefreshMacosNetwork));
+        }
+
+        if self.active_mode.is_some() {
             subs.push(iced::time::every(Duration::from_secs(1)).map(|_| Message::TelemetryTick));
         }
 
@@ -2285,13 +2520,13 @@ impl App {
         let s = i18n::tr(self.data.settings.language);
         let status_bar = container(
             row![
-                text(if self.is_connected {
-                    s.status_connected
-                } else {
-                    s.status_disconnected
+                text(match self.active_mode {
+                    Some(mode) => format!("{} · {}", s.status_connected,
+                        i18n::connection_mode_label(self.data.settings.language, mode)),
+                    None => s.status_disconnected.to_string(),
                 })
                 .size(12)
-                .color(if self.is_connected {
+                .color(if self.active_mode.is_some() {
                     Color::from_rgb(0.25, 0.85, 0.45)
                 } else {
                     Color::from_rgb(0.6, 0.6, 0.65)
@@ -2421,7 +2656,7 @@ impl App {
 
         let connect_label = if self.is_busy {
             s.btn_working
-        } else if self.is_connected {
+        } else if self.active_mode.is_some() {
             s.btn_disconnect
         } else if self.connect_after_routing {
             s.btn_cancel_connect
@@ -2443,11 +2678,9 @@ impl App {
         let active_routing_label =
             i18n::routing_label(lang, self.data.settings.routing_mode).to_string();
 
-        let conn_modes = vec![
-            i18n::connection_mode_label(lang, ConnectionMode::SystemProxy).to_string(),
-            i18n::connection_mode_label(lang, ConnectionMode::Tun).to_string(),
-            i18n::connection_mode_label(lang, ConnectionMode::LocalOnly).to_string(),
-        ];
+        let conn_modes: Vec<_> = MODES.iter()
+            .map(|&mode| i18n::connection_mode_label(lang, mode).to_string())
+            .collect();
         let active_conn_label =
             i18n::connection_mode_label(lang, self.data.settings.connection_mode).to_string();
 
@@ -2470,7 +2703,7 @@ impl App {
             .map(|ms| format!("{ms} ms"))
             .unwrap_or_else(|| "—".to_string());
 
-        let inline_telemetry: Element<'_, Message> = if self.is_connected {
+        let inline_telemetry: Element<'_, Message> = if self.active_mode.is_some() {
             row![
                 text(session_str)
                     .size(13)
@@ -2500,10 +2733,10 @@ impl App {
             Space::new().width(0).into()
         };
 
-        let needs_admin_for_tun = self.data.settings.connection_mode == ConnectionMode::Tun
+        let needs_admin_for_tun = cfg!(windows) && self.data.settings.connection_mode == ConnectionMode::Tun
             && !self.is_elevated
             && !self.service_running
-            && !self.is_connected;
+            && self.active_mode.is_none();
 
         let primary_action_btn: Element<'_, Message> = if needs_admin_for_tun {
             button(
@@ -2529,7 +2762,12 @@ impl App {
             )
             .padding([10, 20])
             .style(move |theme, status| {
-                if self.is_connected {
+                #[cfg(target_os = "macos")]
+        if self.data.settings.connection_mode == ConnectionMode::SystemProxy {
+            subs.push(iced::time::every(Duration::from_secs(3)).map(|_| Message::RefreshMacosNetwork));
+        }
+
+        if self.active_mode.is_some() {
                     button::danger(theme, status)
                 } else {
                     button::primary(theme, status)
@@ -2602,17 +2840,16 @@ impl App {
                     .size(11)
                     .color(Color::from_rgb(0.55, 0.60, 0.68)),
                 row![
-                    pick_list(conn_modes, Some(active_conn_label), move |label| {
-                        let mode = if label.contains("TUN") {
-                            ConnectionMode::Tun
-                        } else if label.contains("Local") || label.contains("локальный") {
-                            ConnectionMode::LocalOnly
-                        } else {
-                            ConnectionMode::SystemProxy
-                        };
-                        Message::SelectConnectionMode(mode)
-                    })
-                    .width(165),
+                    if self.is_busy {
+                        Element::from(container(text(active_conn_label)).width(165).padding(5))
+                    } else {
+                        Element::from(pick_list(conn_modes, Some(active_conn_label), move |label| {
+                            let mode = MODES.iter().copied()
+                                .find(|&mode| i18n::connection_mode_label(lang, mode) == label)
+                                .expect("selection comes from available modes");
+                            Message::SelectConnectionMode(mode)
+                        }).width(165))
+                    },
                     tooltip(
                         container(icons::render(
                             icons::ICON_HELP,
@@ -2632,7 +2869,13 @@ impl App {
                             },
                             ..Default::default()
                         }),
-                        container(text(s.help_connection_modes).size(12).width(320))
+                        container(text(if cfg!(windows) { s.help_connection_modes.to_owned() } else {
+                            let prefix = match lang {
+                                Language::Russian => "Локальные порты настраиваются в приложении. Системный прокси меняет HTTP и HTTPS активной сети. TUN требует подписанного расширения VPN.",
+                                Language::English => "Configure local ports in your app. System proxy changes HTTP and HTTPS for the current network. TUN requires a signed VPN extension.",
+                            };
+                            format!("{prefix}\nSOCKS5 127.0.0.1:{}\nHTTP 127.0.0.1:{}", self.data.settings.socks_port, self.data.settings.http_port)
+                        }).size(12).width(320))
                             .padding(10)
                             .style(|_| container::Style {
                                 background: Some(Background::Color(Color::from_rgb(0.09, 0.11, 0.15))),
@@ -2722,7 +2965,7 @@ impl App {
                             ))
                             .padding([6, 8])
                             .style(subtle_danger_button)
-                            .on_press_maybe(if self.is_service_busy || self.is_connected {
+                            .on_press_maybe(if self.is_service_busy || self.active_mode.is_some() {
                                 None
                             } else {
                                 Some(Message::UninstallService)
@@ -2775,6 +3018,32 @@ impl App {
         });
 
         let mut root_col = column![top_card].spacing(14).width(Length::Fill);
+        #[cfg(target_os = "macos")]
+        if self.active_mode.is_none() && !self.is_busy && rsxray_core::macos::recovery_pending(self.storage.data_dir()) {
+            root_col = root_col.push(button(text(if lang == Language::Russian {
+                "Повторить восстановление системного прокси"
+            } else { "Retry system proxy recovery" })).on_press(Message::RetryRecovery));
+        }
+        #[cfg(target_os = "macos")]
+        if self.data.settings.connection_mode == ConnectionMode::SystemProxy {
+            let label = if self.macos_network_name.is_empty() {
+                format!("HTTP / HTTPS · 127.0.0.1:{}", self.data.settings.http_port)
+            } else {
+                format!("HTTP / HTTPS · {} · 127.0.0.1:{}", self.macos_network_name, self.data.settings.http_port)
+            };
+            root_col = root_col.push(text(label).size(12));
+        }
+        if self.data.settings.connection_mode == ConnectionMode::LocalOnly {
+            let endpoint = |name: &str, port| {
+                button(text(format!("{name} 127.0.0.1:{port}")).size(12))
+                    .style(dark_surface_button).on_press(Message::CopyEndpoint(port))
+            };
+            root_col = root_col.push(row![
+                text(if lang == Language::Russian { "Скопировать адрес" } else { "Copy address" }).size(12),
+                endpoint("SOCKS5", self.data.settings.socks_port),
+                endpoint("HTTP", self.data.settings.http_port),
+            ].spacing(8).align_y(Alignment::Center));
+        }
         if needs_admin_for_tun {
             root_col = root_col.push(admin_banner);
         }

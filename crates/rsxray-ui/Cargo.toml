@@ -7,6 +7,9 @@ edition.workspace = true
 name = "rsxray"
 path = "src/main.rs"
 
+[features]
+macos-tun = ["rsxray-core/macos-tun"]
+
 [dependencies]
 rsxray-core = { path = "../rsxray-core" }
 iced = { version = "0.14", features = ["tokio", "svg"] }

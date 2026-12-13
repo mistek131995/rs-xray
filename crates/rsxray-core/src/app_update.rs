@@ -6,7 +6,13 @@ use semver::Version;
 use serde::{Deserialize, Serialize};
 
 const LATEST: &str = "https://api.github.com/repos/mistek131995/rs-xray/releases/latest";
-pub const ARCHIVE: &str = "rsxray-windows-x64.zip";
+pub const ARCHIVE: &str = if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+    "rsxray-macos-arm64.dmg"
+} else if cfg!(target_os = "macos") {
+    "rsxray-macos-x64.dmg"
+} else {
+    "rsxray-windows-x64.zip"
+};
 
 #[derive(Deserialize)]
 struct Release {

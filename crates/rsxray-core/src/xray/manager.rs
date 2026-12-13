@@ -47,9 +47,9 @@ impl CoreManager {
         for entry in std::fs::read_dir(&self.cores_dir)? {
             let entry = entry?;
             let path = entry.path();
-            if path.is_dir() {
+            if path.is_dir() && !entry.file_name().to_string_lossy().starts_with('.') {
                 let bin_path = path.join(bin_name);
-                if bin_path.exists() {
+                if complete_install(&path) {
                     if let Some(version) = path.file_name().and_then(|n| n.to_str()) {
                         versions.push(InstalledCore {
                             kind: CoreKind::Xray,
@@ -112,7 +112,20 @@ impl CoreManager {
     /// Downloads and extracts a specific Xray-core release into `cores/xray/<tag_name>/`.
     pub async fn install_release(&self, release: &RemoteCoreRelease) -> Result<InstalledCore> {
         let target_dir = self.cores_dir.join(&release.tag_name);
-        std::fs::create_dir_all(&target_dir)?;
+        anyhow::ensure!(
+            release.tag_name.starts_with('v')
+                && release
+                    .tag_name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b".-_".contains(&b)),
+            "Invalid core version"
+        );
+        anyhow::ensure!(
+            !complete_install(&target_dir),
+            "Core version already installed"
+        );
+        std::fs::create_dir_all(&self.cores_dir)?;
+        let staging = tempfile::tempdir_in(&self.cores_dir)?;
 
         let client = reqwest::Client::builder()
             .user_agent("RsXray/0.1")
@@ -127,16 +140,48 @@ impl CoreManager {
             .bytes()
             .await?;
 
-        let dir_clone = target_dir.clone();
+        let digest = client
+            .get(format!("{}.dgst", release.download_url))
+            .send()
+            .await?
+            .error_for_status()?
+            .text()
+            .await?;
+        verify_digest(&bytes, &digest)?;
+        let dir_clone = staging.path().to_owned();
         tokio::task::spawn_blocking(move || extract_xray_zip(&bytes, &dir_clone)).await??;
 
-        let bin_path = target_dir.join(xray_binary_name());
-        if !bin_path.exists() {
-            bail!(
-                "Extracted archive did not contain {}",
-                xray_binary_name()
+        let binary = staging.path().join(xray_binary_name());
+        for name in [xray_binary_name(), "geoip.dat", "geosite.dat"] {
+            anyhow::ensure!(
+                staging.path().join(name).metadata()?.len() > 0,
+                "Empty core file: {name}"
             );
         }
+        let mut cmd = Command::new(binary);
+        #[cfg(windows)]
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        let output = tokio::time::timeout(
+            Duration::from_secs(10),
+            cmd.arg("version").kill_on_drop(true).output(),
+        )
+        .await??;
+        let version = release
+            .tag_name
+            .trim_start_matches('v')
+            .split('-')
+            .next()
+            .unwrap();
+        anyhow::ensure!(
+            output.status.success()
+                && String::from_utf8_lossy(&output.stdout)
+                    .split_whitespace()
+                    .nth(1)
+                    == Some(version),
+            "Unexpected Xray version"
+        );
+        publish_install(staging.path(), &target_dir)?;
+        let bin_path = target_dir.join(xray_binary_name());
 
         Ok(InstalledCore {
             kind: CoreKind::Xray,
@@ -172,7 +217,7 @@ impl CoreManager {
 
         std::fs::create_dir_all(&self.runtime_dir)?;
         let config_path = self.runtime_dir.join("active_config.json");
-        std::fs::write(&config_path, serde_json::to_string_pretty(config_json)?)?;
+        crate::storage::atomic_write(&config_path, &serde_json::to_vec(config_json)?)?;
 
         let mut cmd = Command::new(binary_path);
         cmd.arg("run")
@@ -189,7 +234,12 @@ impl CoreManager {
         #[cfg(windows)]
         cmd.creation_flags(CREATE_NO_WINDOW);
 
-        let mut child = cmd.spawn().context("Failed to spawn xray process")?;
+        let mut child = cmd
+            .spawn()
+            .inspect_err(|_| {
+                let _ = std::fs::remove_file(&config_path);
+            })
+            .context("Failed to spawn xray process")?;
 
         if let Some(stdout) = child.stdout.take() {
             let tx = log_tx.clone();
@@ -243,6 +293,7 @@ impl CoreManager {
         if let Some(mut child) = self.child.take() {
             let _ = child.kill().await;
             let _ = child.wait().await;
+            let _ = std::fs::remove_file(self.runtime_dir.join("active_config.json"));
         }
     }
 
@@ -449,6 +500,78 @@ fn expected_xray_asset_name() -> &'static str {
     return "Xray-macos-arm64-v8a.zip";
 }
 
+fn complete_install(dir: &Path) -> bool {
+    [xray_binary_name(), "geoip.dat", "geosite.dat"]
+        .iter()
+        .all(|file| {
+            dir.join(file)
+                .metadata()
+                .is_ok_and(|meta| meta.is_file() && meta.len() != 0)
+        })
+}
+
+// Called only after the new download has passed checksum, contents and version checks.
+fn publish_install(staging: &Path, target: &Path) -> Result<()> {
+    let parent = target.parent().context("Missing core directory")?;
+    let lock = std::fs::File::options()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(parent.join(".install.lock"))?;
+    lock.try_lock()
+        .context("Another core installation is in progress")?;
+    let mut backup = None;
+    if target.try_exists()? {
+        anyhow::ensure!(
+            target.symlink_metadata()?.is_dir(),
+            "Invalid core directory"
+        );
+        anyhow::ensure!(!complete_install(target), "Core version already installed");
+        // Preserve unexpected user files in the old directory.
+        let previous = parent.join(format!(".incomplete-{}", uuid::Uuid::new_v4()));
+        std::fs::rename(target, &previous)?;
+        backup = Some(previous);
+    }
+    if let Err(err) = std::fs::rename(staging, target) {
+        if let Some(previous) = backup {
+            std::fs::rename(&previous, target).with_context(|| {
+                format!("Cannot restore old directory from {}", previous.display())
+            })?;
+        }
+        return Err(err.into());
+    }
+    if let Some(previous) = backup {
+        // Only remove an empty leftover. Never recursively delete its contents.
+        let _ = std::fs::remove_dir(previous);
+    }
+    Ok(())
+}
+
+fn verify_digest(bytes: &[u8], digest: &str) -> Result<()> {
+    use sha2::{Digest, Sha256};
+    let expected = digest
+        .lines()
+        .filter_map(|line| line.split_once('='))
+        .find(|(label, _)| {
+            matches!(
+                label.trim().to_ascii_uppercase().as_str(),
+                "SHA256" | "SHA2-256"
+            )
+        })
+        .context("Missing Xray SHA-256 checksum")?
+        .1
+        .trim();
+    let actual: String = Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    anyhow::ensure!(
+        actual.eq_ignore_ascii_case(expected),
+        "Xray SHA-256 checksum mismatch"
+    );
+    Ok(())
+}
+
 fn extract_xray_zip(zip_bytes: &[u8], dest_dir: &Path) -> Result<()> {
     let cursor = Cursor::new(zip_bytes);
     let mut archive = zip::ZipArchive::new(cursor)?;
@@ -497,6 +620,42 @@ mod tests {
             manager.child = Some(cmd.spawn().unwrap());
             manager
         }
+    }
+
+    #[test]
+    fn incomplete_install_can_be_retried_and_complete_install_is_protected() {
+        let root = tempfile::tempdir().unwrap();
+        let mgr = CoreManager::new(root.path());
+        let target = mgr.cores_dir().join("v1");
+        std::fs::create_dir_all(&target).unwrap();
+        let staging = mgr.cores_dir().join(".staging");
+        assert!(publish_install(&staging, &target).is_err());
+        assert!(target.is_dir());
+        std::fs::write(target.join(xray_binary_name()), b"partial").unwrap();
+        assert!(mgr.list_installed_versions().unwrap().is_empty());
+        std::fs::create_dir(&staging).unwrap();
+        for file in [xray_binary_name(), "geoip.dat", "geosite.dat"] {
+            std::fs::write(staging.join(file), b"ok").unwrap();
+        }
+        publish_install(&staging, &target).unwrap();
+        assert_eq!(mgr.list_installed_versions().unwrap().len(), 1);
+        std::fs::create_dir(&staging).unwrap();
+        assert!(publish_install(&staging, &target).is_err());
+        assert_eq!(
+            std::fs::read(target.join(xray_binary_name())).unwrap(),
+            b"ok"
+        );
+    }
+
+    #[test]
+    fn checks_openssl_digests() {
+        let hash = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        for label in ["SHA256", "SHA2-256"] {
+            let file = format!("MD5= ...\n{label}= {hash}\r\nSHA512= ...");
+            assert!(verify_digest(b"abc", &file).is_ok());
+            assert!(verify_digest(b"abcd", &file).is_err());
+        }
+        assert!(verify_digest(b"abc", hash).is_err());
     }
 
     #[test]

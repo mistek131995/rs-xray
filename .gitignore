@@ -1,4 +1,7 @@
 /target/
+/dist/
+*.provisionprofile
+*.p12
 /rsxray_data/
 /rustxray_data/
 **/*.rs.bk

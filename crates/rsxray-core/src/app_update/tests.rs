@@ -18,6 +18,23 @@ fn release(tag: &str) -> Release {
 }
 
 #[test]
+fn requires_an_asset_for_this_architecture() {
+    let mut r = release("v0.5.0");
+    r.assets = [
+        "rsxray-windows-x64.zip",
+        "rsxray-macos-arm64.dmg",
+        "rsxray-macos-x64.dmg",
+    ]
+    .into_iter()
+    .map(|name| Asset { name: name.into() })
+    .collect();
+    let current = version("0.4.1");
+    r.assets.retain(|a| a.name != ARCHIVE);
+    assert_eq!(r.assets.len(), 2);
+    assert_eq!(evaluate(r, &current), Err(CheckError::PendingAssets));
+}
+
+#[test]
 fn compares_semver_and_replaces_previous_result() {
     let mut cache = Cache::restore(None, version("0.4.9"));
     cache.record(evaluate(release("v0.4.10"), &cache.current), now());
@@ -138,8 +155,11 @@ async fn simulated(status: u16, body: &str) -> CheckResult {
 
 #[tokio::test]
 async fn handles_github_responses() {
-    let body = r#"{"tag_name":"v0.4.2","draft":false,"prerelease":false,"assets":[{"name":"rsxray-windows-x64.zip"}]}"#;
-    assert_eq!(simulated(200, body).await, Ok(version("0.4.2")));
+    let body = r#"{"tag_name":"v0.4.2","draft":false,"prerelease":false,"assets":[{"name":"__ARCHIVE__"}]}"#;
+    assert_eq!(
+        simulated(200, &body.replace("__ARCHIVE__", ARCHIVE)).await,
+        Ok(version("0.4.2"))
+    );
     assert_eq!(simulated(200, "{").await, Err(CheckError::Invalid));
     assert_eq!(simulated(404, "").await, Err(CheckError::Missing));
     assert_eq!(simulated(503, "").await, Err(CheckError::Network));

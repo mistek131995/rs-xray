@@ -99,7 +99,13 @@ impl ConnectionManager {
     /// Fallback if both processes stopped, e.g. a power loss.
     pub fn recover(dir: &Path) -> Result<()> {
         let _lock = session_lock(dir)?;
-        sysproxy::restore(dir)
+        let recovery = sysproxy::restore(dir);
+        let cleanup = std::fs::remove_file(dir.join("runtime/active_config.json"));
+        recovery?;
+        match cleanup {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+            _ => Ok(()),
+        }
     }
 
     pub async fn connect(
@@ -111,6 +117,7 @@ impl ConnectionManager {
         logs: UnboundedSender<String>,
         snapshot: Option<Arc<RoutingSnapshot>>,
     ) -> Result<()> {
+        crate::platform::check_mode(settings.connection_mode)?;
         if settings.routing_mode == RoutingMode::AllowDomains
             && !snapshot.as_ref().is_some_and(|s| s.matches(&settings))
         {
@@ -201,16 +208,26 @@ enum Owner {
     Idle,
     LocalOnly,
     Proxy,
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
     LocalTun(u16),
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
     ServiceTun(u16),
+    #[cfg(target_os = "macos")]
+    PacketTunnel,
 }
 
 impl Owner {
     fn for_start(settings: &AppSettings, use_service: bool) -> Self {
+        #[cfg(target_os = "macos")]
+        let _ = use_service;
         match settings.connection_mode {
             ConnectionMode::SystemProxy => Self::Proxy,
             ConnectionMode::LocalOnly => Self::LocalOnly,
+            #[cfg(target_os = "macos")]
+            ConnectionMode::Tun => Self::PacketTunnel,
+            #[cfg(not(target_os = "macos"))]
             ConnectionMode::Tun if use_service => Self::ServiceTun(settings.socks_port),
+            #[cfg(not(target_os = "macos"))]
             ConnectionMode::Tun => Self::LocalTun(settings.socks_port),
         }
     }
@@ -221,6 +238,8 @@ struct Session {
     owner: Owner,
     xray: CoreManager,
     tun: TunManager,
+    #[cfg(target_os = "macos")]
+    probe: tokio::task::JoinSet<()>,
     routes: Option<Arc<RoutingSnapshot>>,
 }
 
@@ -231,6 +250,8 @@ impl Session {
             owner: Owner::Idle,
             xray: CoreManager::new(dir),
             tun: TunManager::new(dir),
+            #[cfg(target_os = "macos")]
+            probe: tokio::task::JoinSet::new(),
             routes: None,
         }
     }
@@ -238,8 +259,33 @@ impl Session {
     async fn stop(&mut self) -> Result<()> {
         // A failed network cleanup must never leave the child process running.
         // Keep the owner until cleanup succeeds so the next stop can retry it.
+        #[cfg(target_os = "macos")]
+        if matches!(self.owner, Owner::Proxy | Owner::PacketTunnel) {
+            let dir = self.dir.clone();
+            let owner = self.owner;
+            let cleanup = tokio::task::spawn_blocking(move || {
+                if owner == Owner::Proxy {
+                    sysproxy::restore(&dir)
+                } else {
+                    crate::macos::stop_tunnel()
+                }
+            })
+            .await?;
+            self.probe.shutdown().await;
+            self.xray.stop().await;
+            // A failed proxy restore is recoverable from disk. Do not hold
+            // the session hostage if the user switches to local-only mode.
+            if self.owner == Owner::Proxy {
+                self.owner = Owner::Idle;
+            }
+            cleanup?;
+            self.owner = Owner::Idle;
+            return Ok(());
+        }
         self.xray.stop().await;
         match self.owner {
+            #[cfg(target_os = "macos")]
+            Owner::PacketTunnel => unreachable!(),
             Owner::Idle => return Ok(()),
             Owner::LocalOnly => {}
             Owner::Proxy => sysproxy::restore(&self.dir)?,
@@ -263,6 +309,7 @@ impl Session {
             use_service,
             routes,
         } = request;
+        crate::platform::check_mode(settings.connection_mode)?;
         let next = Owner::for_start(&settings, use_service);
         let core = self
             .xray
@@ -273,6 +320,11 @@ impl Session {
         resolve_routes(&settings, routes, &mut self.routes)?;
         let rules = self.routes.as_ref().map(|s| s.rules());
         let mut config = generate_xray_config_with_lists(&node, &settings, rules);
+        #[cfg(target_os = "macos")]
+        if self.owner == Owner::PacketTunnel {
+            // Resolve the new upstream on the physical network.
+            self.stop().await?;
+        }
         let ips = tun::resolve_ipv4(&node.server).await;
         if settings.connection_mode == ConnectionMode::Tun {
             if ips.is_empty() {
@@ -307,6 +359,14 @@ impl Session {
         if !keep_tun {
             self.stop().await?;
         }
+        #[cfg(target_os = "macos")]
+        let bridge = if next == Owner::PacketTunnel {
+            let interface = tokio::task::spawn_blocking(crate::macos::interface).await??;
+            let probe = bind_probe(&mut config).await?;
+            Some((prepare_tunnel(&mut config, interface, &settings)?, probe))
+        } else {
+            None
+        };
         self.xray
             .start(
                 Path::new(&core.binary_path),
@@ -319,16 +379,39 @@ impl Session {
         if !keep_tun {
             self.owner = Owner::LocalOnly;
         }
-        if !keep_tun && settings.connection_mode == ConnectionMode::Tun {
+        if cfg!(windows) && !keep_tun && settings.connection_mode == ConnectionMode::Tun {
             tokio::select! {
                 error = self.xray.wait_for_exit() => return Err(error),
                 result = self.tun.ensure_installed(Some(settings.http_port), &logs) => result?,
             }
         }
+        #[cfg(target_os = "macos")]
+        if next == Owner::Proxy {
+            let dir = self.dir.clone();
+            let port = settings.http_port;
+            tokio::task::spawn_blocking(move || sysproxy::enable(&dir, port)).await??;
+            self.owner = next;
+            if !self.xray.is_running() {
+                bail!("Xray exited while configuring the proxy");
+            }
+            return Ok(());
+        }
         self.owner = next;
         match next {
             Owner::LocalOnly => {}
             Owner::Proxy => sysproxy::enable(&self.dir, settings.http_port)?,
+            #[cfg(target_os = "macos")]
+            Owner::PacketTunnel => {
+                let ((port, interface, secret), probe) = bridge.context("Missing packet bridge")?;
+                let probe_port = probe.local_addr()?.port();
+                self.probe.spawn(serve_probe(probe));
+                verify_bridge(port, &secret).await?;
+                let endpoint = ips[0].clone();
+                tokio::task::spawn_blocking(move || {
+                    crate::macos::start_tunnel(port, &endpoint, &interface, &secret, probe_port)
+                })
+                .await??;
+            }
             Owner::LocalTun(_) if keep_tun => self.tun.update_bypass_routes(&ips).await?,
             Owner::LocalTun(port) => self.tun.start(ips, port, logs).await?,
             Owner::ServiceTun(port) => {
@@ -351,6 +434,111 @@ impl Session {
         }
         Ok(())
     }
+}
+
+// A private UDP round trip exercises HEV, SOCKS authentication and Xray
+// without sending a health check to a third party or relying on Internet access.
+#[cfg(any(target_os = "macos", test))]
+async fn bind_probe(config: &mut serde_json::Value) -> Result<tokio::net::UdpSocket> {
+    use serde_json::json;
+    let socket = tokio::net::UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
+    let port = socket.local_addr()?.port();
+    config["outbounds"]
+        .as_array_mut()
+        .context("Missing outbounds")?
+        .push(json!({
+            "tag":"packet-check","protocol":"freedom",
+            "settings":{"redirect":format!("127.0.0.1:{port}")}
+        }));
+    config["routing"]["rules"]
+        .as_array_mut()
+        .context("Missing rules")?
+        .insert(
+            0,
+            json!({
+                "type":"field","inboundTag":["packet-in"],"network":"udp",
+                "ip":["192.0.2.1/32"],"port":port.to_string(),"outboundTag":"packet-check"
+            }),
+        );
+    Ok(socket)
+}
+
+#[cfg(any(target_os = "macos", test))]
+async fn serve_probe(socket: tokio::net::UdpSocket) {
+    let mut buf = [0u8; 17];
+    while let Ok((n, peer)) = socket.recv_from(&mut buf).await {
+        if n == 16 && peer.ip().is_loopback() {
+            let _ = socket.send_to(&buf[..n], peer).await;
+        }
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+async fn verify_bridge(port: u16, secret: &str) -> Result<()> {
+    use tokio::io::AsyncReadExt;
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        let mut socket =
+            tokio::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port)).await?;
+        socket.write_all(&[5, 1, 2]).await?;
+        let mut reply = [0; 2];
+        socket.read_exact(&mut reply).await?;
+        anyhow::ensure!(
+            reply == [5, 2],
+            "Tunnel SOCKS endpoint does not require authentication"
+        );
+        let mut login = b"\x01\x06rsxray".to_vec();
+        login.push(u8::try_from(secret.len())?);
+        login.extend_from_slice(secret.as_bytes());
+        socket.write_all(&login).await?;
+        socket.read_exact(&mut reply).await?;
+        anyhow::ensure!(reply == [1, 0], "Tunnel SOCKS authentication failed");
+        Ok(())
+    })
+    .await
+    .context("Tunnel SOCKS handshake timed out")?
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn prepare_tunnel(
+    config: &mut serde_json::Value,
+    interface: String,
+    settings: &AppSettings,
+) -> Result<(u16, String, String)> {
+    use serde_json::json;
+    use std::net::{Ipv4Addr, TcpListener};
+    // Leave the public local SOCKS port unchanged. The extension gets a
+    // fresh authenticated loopback endpoint for this one session only.
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+    let port = listener.local_addr()?.port();
+    anyhow::ensure!(
+        ![settings.socks_port, settings.http_port, settings.api_port].contains(&port),
+        "Tunnel port collision, retry connection"
+    );
+    let secret = uuid::Uuid::new_v4().to_string();
+    config["inbounds"].as_array_mut().context("Missing inbounds")?.push(json!({
+        "tag":"packet-in", "listen":"127.0.0.1", "port":port, "protocol":"socks",
+        "settings":{"auth":"password","accounts":[{"user":"rsxray","pass":secret}],"udp":true,"ip":"127.0.0.1"},
+        "sniffing":{"enabled":true,"destOverride":["http","tls","quic"],"routeOnly":true}
+    }));
+    for outbound in config["outbounds"]
+        .as_array_mut()
+        .context("Missing outbounds")?
+    {
+        if matches!(outbound["tag"].as_str(), Some("direct" | "proxy")) {
+            outbound["streamSettings"]["sockopt"]["interface"] = json!(interface);
+        }
+    }
+    // DNS traffic must not fall into the direct catch-all of list routing.
+    config["routing"]["rules"]
+        .as_array_mut()
+        .context("Missing rules")?
+        .insert(
+            0,
+            json!({
+                "type":"field","inboundTag":["packet-in"],"port":"53","outboundTag":"proxy"
+            }),
+        );
+    Ok((port, interface, secret))
 }
 
 async fn configure_service_tun(
@@ -384,6 +572,7 @@ pub fn run_worker() -> Result<()> {
     let storage = Storage::new()?;
     let dir = storage.data_dir();
     let _lock = session_lock(dir)?;
+    #[cfg(not(target_os = "macos"))]
     sysproxy::restore(dir)?;
     let mut session = Session::new(dir);
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -416,10 +605,32 @@ async fn serve(
 ) -> Result<()> {
     let result = async {
         let mut lines = input.lines();
+        #[cfg(target_os = "macos")]
+        let mut health = tokio::time::interval(std::time::Duration::from_secs(2));
         loop {
             let line = tokio::select! {
                 error = session.xray.wait_for_exit() => return Err(error),
                 line = lines.next_line() => line?,
+                _ = async {
+                    #[cfg(target_os="macos")]
+                    health.tick().await;
+                    #[cfg(not(target_os="macos"))]
+                    std::future::pending::<()>().await;
+                } => {
+                    #[cfg(target_os="macos")]
+                    match session.owner {
+                        Owner::Proxy => {
+                            let dir = session.dir.clone();
+                            tokio::task::spawn_blocking(move || crate::macos::check_proxy(&dir))
+                                .await??;
+                        }
+                        Owner::PacketTunnel => {
+                            tokio::task::spawn_blocking(crate::macos::check_tunnel).await??;
+                        }
+                        _ => {}
+                    }
+                    continue;
+                },
             };
             let Some(line) = line else { break };
             let request = serde_json::from_str::<Option<Start>>(&line)?;
@@ -443,6 +654,51 @@ async fn serve(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn recovery_cannot_remove_an_active_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = dir.path().join("runtime");
+        std::fs::create_dir(&runtime).unwrap();
+        let config = runtime.join("active_config.json");
+        std::fs::write(&config, "{}").unwrap();
+        let lock = session_lock(dir.path()).unwrap();
+        assert!(ConnectionManager::recover(dir.path()).is_err());
+        assert!(config.exists());
+        drop(lock);
+        ConnectionManager::recover(dir.path()).unwrap();
+        assert!(!config.exists());
+    }
+
+    #[cfg(not(any(windows, all(target_os = "macos", feature = "macos-tun"))))]
+    #[tokio::test]
+    async fn unsupported_modes_leave_the_existing_session_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = Session::new(dir.path());
+        session.owner = Owner::LocalOnly;
+        for mode in [ConnectionMode::Tun, ConnectionMode::SystemProxy] {
+            if crate::platform::MODES.contains(&mode) {
+                continue;
+            }
+            let request = Start {
+                settings: AppSettings {
+                    connection_mode: mode,
+                    ..Default::default()
+                },
+                node: crate::parser::parse_single_uri("trojan://test@localhost:443").unwrap(),
+                version: "absent".into(),
+                use_service: true,
+                routes: None,
+            };
+            let (tx, _) = mpsc::unbounded_channel();
+            let err = session.start(request, tx).await.unwrap_err();
+            assert!(err.to_string().contains("Unsupported connection mode"));
+            assert_eq!(session.owner, Owner::LocalOnly);
+            assert_eq!(dir.path().read_dir().unwrap().count(), 0);
+        }
+        #[cfg(not(target_os = "macos"))]
+        assert!(sysproxy::enable(dir.path(), 8080).is_err());
+    }
 
     #[tokio::test]
     async fn worker_requires_a_complete_matching_routing_revision() {
@@ -478,9 +734,83 @@ mod tests {
         assert!(Arc::ptr_eq(&first, cache.as_ref().unwrap()));
     }
 
+    #[tokio::test]
+    async fn packet_check_is_local_and_does_not_depend_on_selected_routing() {
+        let mut config =
+            serde_json::json!({"outbounds":[],"routing":{"rules":[{"outboundTag":"direct"}]}});
+        let socket = bind_probe(&mut config).await.unwrap();
+        let addr = socket.local_addr().unwrap();
+        assert!(addr.ip().is_loopback());
+        let rule = &config["routing"]["rules"][0];
+        assert_eq!(rule["inboundTag"][0], "packet-in");
+        assert_eq!(rule["port"], addr.port().to_string());
+        assert_eq!(rule["ip"][0], "192.0.2.1/32");
+        assert_eq!(
+            config["outbounds"][0]["settings"]["redirect"],
+            addr.to_string()
+        );
+        let task = tokio::spawn(serve_probe(socket));
+        let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        client.connect(addr).await.unwrap();
+        let nonce = uuid::Uuid::new_v4();
+        client.send(b"invalid").await.unwrap();
+        client.send(nonce.as_bytes()).await.unwrap();
+        let mut reply = [0; 16];
+        let n = tokio::time::timeout(std::time::Duration::from_secs(2), client.recv(&mut reply))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(n, 16);
+        assert_eq!(&reply, nonce.as_bytes());
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn bridge_requires_a_matching_auth_response() {
+        use tokio::io::AsyncReadExt;
+        for status in [0, 1] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let peer = tokio::spawn(async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut greeting = [0; 3];
+                sock.read_exact(&mut greeting).await.unwrap();
+                assert_eq!(greeting, [5, 1, 2]);
+                sock.write_all(&[5, 2]).await.unwrap();
+                let mut login = [0; 13];
+                sock.read_exact(&mut login).await.unwrap();
+                assert_eq!(&login, b"\x01\x06rsxray\x04test");
+                sock.write_all(&[1, status]).await.unwrap();
+            });
+            assert_eq!(verify_bridge(port, "test").await.is_ok(), status == 0);
+            peer.await.unwrap();
+        }
+    }
+
+    #[test]
+    fn bridge_has_separate_credentials_and_binds_egress() {
+        let settings = AppSettings::default();
+        let node = crate::parser::parse_single_uri("trojan://test@localhost:443").unwrap();
+        let mut config = crate::xray::config::generate_xray_config(&node, &settings);
+        let (port, _, secret) = prepare_tunnel(&mut config, "en0".into(), &settings).unwrap();
+        let bridge = &config["inbounds"][3];
+        assert_eq!(bridge["port"], port);
+        assert_eq!(bridge["settings"]["accounts"][0]["pass"], secret);
+        assert_eq!(config["inbounds"][1]["settings"]["auth"], "noauth");
+        for i in 0..2 {
+            assert_eq!(
+                config["outbounds"][i]["streamSettings"]["sockopt"]["interface"],
+                "en0"
+            );
+        }
+        assert_eq!(config["routing"]["rules"][0]["port"], "53");
+    }
+
+    #[cfg(not(target_os = "macos"))]
     #[test]
     fn service_availability_does_not_claim_other_modes() {
         let mut settings = AppSettings::default();
+        settings.connection_mode = ConnectionMode::SystemProxy;
         assert_eq!(Owner::for_start(&settings, true), Owner::Proxy);
         settings.connection_mode = ConnectionMode::LocalOnly;
         assert_eq!(Owner::for_start(&settings, true), Owner::LocalOnly);
@@ -542,6 +872,7 @@ mod tests {
         );
     }
 
+    #[cfg(not(target_os = "macos"))]
     #[test]
     fn different_socks_port_requires_a_new_adapter() {
         let mut settings = AppSettings {
