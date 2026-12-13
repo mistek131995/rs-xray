@@ -21,4 +21,4 @@ xcrun clang -fobjc-arc -fblocks -arch "$arch" -mmacosx-version-min=11.0 \
     -framework Foundation -framework NetworkExtension -o "$out/PacketTunnel"
 find "$src" -type f \( -iname 'LICENSE*' -o -iname COPYING \) -exec cat {} \; > "$out/ThirdParty.txt"
 test -s "$out/ThirdParty.txt"
-lipo -verify_arch "$arch" "$out/PacketTunnel"
+lipo "$out/PacketTunnel" -verify_arch "$arch"

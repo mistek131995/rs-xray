@@ -7,7 +7,7 @@ case "$(uname -m)" in
   *) exit 1 ;;
 esac
 bin=target/release/rsxray
-lipo -verify_arch "$(uname -m)" "$bin"
+lipo "$bin" -verify_arch "$(uname -m)"
 version=$(cargo metadata --locked --no-deps --format-version 1 | jq -er '.packages[] | select(.name == "rsxray-ui") | .version')
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
