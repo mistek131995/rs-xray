@@ -95,7 +95,7 @@ mod win_service {
                 _ = &mut shutdown_rx => {
                     let mut guard = tun_state.lock().await;
                     if let Some(mut active) = guard.take() {
-                        active.tun.stop().await;
+                        let _ = active.tun.stop().await;
                     }
                     break;
                 }
@@ -147,8 +147,23 @@ mod win_service {
             }) => {
                 let (log_tx, mut log_rx) = mpsc::unbounded_channel();
                 let mut guard = tun_state.lock().await;
-                if let Some(mut prev) = guard.take() {
-                    prev.tun.stop().await;
+                if let Some(prev) = guard.as_mut() {
+                    if let Err(e) = prev.tun.stop().await {
+                        let running = prev.tun.is_running();
+                        let resp = ServiceResponse {
+                            ok: false,
+                            message: format!("{e:#}"),
+                            tun_running: running,
+                            logs: Vec::new(),
+                        };
+                        if let Ok(mut json) = serde_json::to_string(&resp) {
+                            json.push('\n');
+                            let _ = writer.write_all(json.as_bytes()).await;
+                            let _ = writer.flush().await;
+                        }
+                        return;
+                    }
+                    *guard = None;
                 }
                 let mut tun = TunManager::new(&PathBuf::from(&data_dir));
                 let res = tun.start(bypass_ips, socks_port, log_tx).await;
@@ -167,7 +182,7 @@ mod win_service {
                         }
                     }
                     Err(e) => {
-                        tun.stop().await;
+                        let _ = tun.stop().await;
                         ServiceResponse {
                             ok: false,
                             message: format!("{e:#}"),
@@ -203,14 +218,30 @@ mod win_service {
             }
             Ok(ServiceRequest::StopTun) => {
                 let mut guard = tun_state.lock().await;
-                if let Some(mut active) = guard.take() {
-                    active.tun.stop().await;
-                }
-                ServiceResponse {
-                    ok: true,
-                    message: "TUN stopped".to_string(),
-                    tun_running: false,
-                    logs: Vec::new(),
+                let res = if let Some(active) = guard.as_mut() {
+                    active.tun.stop().await
+                } else {
+                    Ok(())
+                };
+                match res {
+                    Ok(()) => {
+                        *guard = None;
+                        ServiceResponse {
+                            ok: true,
+                            message: "TUN stopped".to_string(),
+                            tun_running: false,
+                            logs: Vec::new(),
+                        }
+                    }
+                    Err(e) => {
+                        let running = guard.as_mut().is_some_and(|t| t.tun.is_running());
+                        ServiceResponse {
+                            ok: false,
+                            message: format!("{e:#}"),
+                            tun_running: running,
+                            logs: Vec::new(),
+                        }
+                    }
                 }
             }
             Err(e) => ServiceResponse {

@@ -98,6 +98,148 @@ fn pending_connection_keeps_requested_mode_and_flags() {
     }
 }
 
+#[derive(Debug, Default, PartialEq, Eq)]
+struct SwitchOutcome {
+    reconnect_now: bool,
+    restore_node_id: Option<Uuid>,
+    session_lost: bool,
+}
+
+fn on_connect_finished(
+    active_node_id: Option<Uuid>,
+    connected_node_id: &mut Option<Uuid>,
+    pending_reconnect: &mut bool,
+    res: &Result<(ConnectionMode, Uuid), (String, bool)>,
+) -> SwitchOutcome {
+    match res {
+        Ok((_, connected_id)) => {
+            *connected_node_id = Some(*connected_id);
+            let reconnect_now =
+                std::mem::take(pending_reconnect) || active_node_id != Some(*connected_id);
+            SwitchOutcome {
+                reconnect_now,
+                restore_node_id: None,
+                session_lost: false,
+            }
+        }
+        Err((_, true)) => {
+            if std::mem::take(pending_reconnect) {
+                SwitchOutcome {
+                    reconnect_now: true,
+                    restore_node_id: None,
+                    session_lost: false,
+                }
+            } else {
+                SwitchOutcome {
+                    reconnect_now: false,
+                    restore_node_id: *connected_node_id,
+                    session_lost: false,
+                }
+            }
+        }
+        Err((_, false)) => {
+            *pending_reconnect = false;
+            *connected_node_id = None;
+            SwitchOutcome {
+                reconnect_now: false,
+                restore_node_id: None,
+                session_lost: true,
+            }
+        }
+    }
+}
+
+#[test]
+fn rapid_switch_a_b_c_triggers_reconnect_to_latest_node() {
+    let a = Uuid::new_v4();
+    let b = Uuid::new_v4();
+    let c = Uuid::new_v4();
+
+    // Connected to A, user clicks B (in flight), then clicks C while busy.
+    let mut connected = Some(a);
+    let mut pending = true;
+    let outcome = on_connect_finished(
+        Some(c),
+        &mut connected,
+        &mut pending,
+        &Ok((ConnectionMode::Tun, b)),
+    );
+    assert_eq!(connected, Some(b));
+    assert!(!pending);
+    assert!(outcome.reconnect_now);
+    assert!(!outcome.session_lost);
+
+    // Even if pending wasn't set (e.g. initial connect A -> user selected B while connecting),
+    // mismatch between active_node_id and connected_id still triggers reconnect.
+    let mut connected = None;
+    let mut pending = false;
+    let outcome = on_connect_finished(
+        Some(b),
+        &mut connected,
+        &mut pending,
+        &Ok((ConnectionMode::Tun, a)),
+    );
+    assert!(outcome.reconnect_now);
+
+    // Final connect to C settles cleanly with no further reconnect.
+    let outcome = on_connect_finished(
+        Some(c),
+        &mut connected,
+        &mut pending,
+        &Ok((ConnectionMode::Tun, c)),
+    );
+    assert_eq!(connected, Some(c));
+    assert!(!outcome.reconnect_now);
+}
+
+#[test]
+fn failed_switch_restores_previous_node_when_session_preserved() {
+    let a = Uuid::new_v4();
+    let b = Uuid::new_v4();
+    let c = Uuid::new_v4();
+
+    // Switch A -> B fails, previous session preserved, no pending switch -> restore A.
+    let mut connected = Some(a);
+    let mut pending = false;
+    let outcome = on_connect_finished(
+        Some(b),
+        &mut connected,
+        &mut pending,
+        &Err(("DNS failed".into(), true)),
+    );
+    assert!(!outcome.session_lost);
+    assert!(!outcome.reconnect_now);
+    assert_eq!(outcome.restore_node_id, Some(a));
+    assert_eq!(connected, Some(a));
+
+    // Switch A -> B fails with preserved session, but user already clicked C -> reconnect to C.
+    let mut connected = Some(a);
+    let mut pending = true;
+    let outcome = on_connect_finished(
+        Some(c),
+        &mut connected,
+        &mut pending,
+        &Err(("DNS failed".into(), true)),
+    );
+    assert!(!outcome.session_lost);
+    assert!(outcome.reconnect_now);
+    assert_eq!(outcome.restore_node_id, None);
+
+    // Unpreserved failure drops session.
+    let mut connected = Some(a);
+    let mut pending = true;
+    let outcome = on_connect_finished(
+        Some(b),
+        &mut connected,
+        &mut pending,
+        &Err(("Rollback failed".into(), false)),
+    );
+    assert!(outcome.session_lost);
+    assert!(!outcome.reconnect_now);
+    assert_eq!(connected, None);
+    assert!(!pending);
+}
+
 fn unsupported_mode(lang: Language) -> &'static str {
     match lang {
         Language::Russian => "Режим недоступен. Выберите «Только локально».",
@@ -169,6 +311,8 @@ struct App {
     is_fetching_releases: bool,
     downloading_release_idx: Option<usize>,
     active_mode: Option<ConnectionMode>,
+    connected_node_id: Option<Uuid>,
+    pending_reconnect: bool,
     is_busy: bool,
     quitting: bool,
     connected_at: Option<Instant>,
@@ -202,7 +346,7 @@ enum Message {
     SwitchTab(Tab),
     ToggleConnect,
     Reconnect,
-    ConnectFinished(Result<ConnectionMode, String>),
+    ConnectFinished(Result<(ConnectionMode, Uuid), (String, bool)>),
     DisconnectFinished(Result<(), String>),
     SelectNode(Uuid),
     DeleteNode(Uuid),
@@ -312,6 +456,8 @@ impl App {
             is_fetching_releases: false,
             downloading_release_idx: None,
             active_mode: None,
+            connected_node_id: None,
+            pending_reconnect: false,
             is_busy: false,
             quitting: false,
             connected_at: None,
@@ -522,6 +668,7 @@ impl App {
             return Task::none();
         }
         self.is_busy = true;
+        self.pending_reconnect = false;
         self.status_message = if self.active_mode.is_some() {
             s.status_reconnecting.to_string()
         } else {
@@ -534,11 +681,14 @@ impl App {
         Task::perform(
             async move {
                 let mode = settings.connection_mode;
-                connection.lock().await
+                let mut manager = connection.lock().await;
+                match manager
                     .connect(node, settings, core, use_service, logs, snapshot)
                     .await
-                    .map(|()| mode)
-                    .map_err(|e| format!("{e:#}"))
+                {
+                    Ok(()) => Ok((mode, node_id)),
+                    Err(err) => Err((err.message, err.session_preserved)),
+                }
             },
             Message::ConnectFinished,
         )
@@ -547,6 +697,7 @@ impl App {
     fn stop_connection_task(&mut self) -> Task<Message> {
         let s = i18n::tr(self.data.settings.language);
         self.is_busy = true;
+        self.pending_reconnect = false;
         self.status_message = s.status_disconnecting.to_string();
         let connection = self.connection.clone();
         Task::perform(
@@ -603,18 +754,27 @@ impl App {
             }
             Message::Reconnect => {
                 if self.is_busy {
+                    self.pending_reconnect = true;
                     return Task::none();
                 }
+                self.pending_reconnect = false;
                 self.start_connection_task()
             }
             Message::ConnectFinished(res) => {
                 let s = i18n::tr(self.data.settings.language);
                 self.is_busy = false;
                 if self.quitting {
+                    self.pending_reconnect = false;
                     return self.stop_connection_task();
                 }
+                let outcome = on_connect_finished(
+                    self.data.settings.active_node_id,
+                    &mut self.connected_node_id,
+                    &mut self.pending_reconnect,
+                    &res,
+                );
                 match res {
-                    Ok(mode) => {
+                    Ok((mode, _)) => {
                         self.active_mode = Some(mode);
                         self.connected_at = Some(Instant::now());
                         self.last_stats = (0, 0);
@@ -623,27 +783,42 @@ impl App {
                         self.status_message = s.status_connected_msg.to_string();
                         self.push_log(format!("[RsXray] {}", s.status_connected_msg));
                         self.update_tray_icon();
+                        if outcome.reconnect_now {
+                            return self.start_connection_task();
+                        }
                         if self.connect_after_routing && !self.routing.loading() {
                             return self.apply_routing();
                         }
                         return self.update(Message::RunUrlTest);
                     }
-                    Err(err) => {
-                        self.connect_after_routing = false;
-                        self.active_mode = None;
-                        self.connected_at = None;
+                    Err((err, _)) => {
+                        if outcome.session_lost {
+                            self.connect_after_routing = false;
+                            self.active_mode = None;
+                            self.connected_at = None;
+                        } else if let Some(prev_id) = outcome.restore_node_id {
+                            if self.data.settings.active_node_id != Some(prev_id) {
+                                self.data.settings.active_node_id = Some(prev_id);
+                                self.save_data();
+                            }
+                        }
                         self.status_message = format!("{}: {err}", s.status_error_prefix);
                         self.push_log(format!("[RsXray] {}: {err}", s.status_error_prefix));
                         self.update_tray_icon();
+                        if outcome.reconnect_now {
+                            return self.start_connection_task();
+                        }
                     }
                 }
                 Task::none()
             }
             Message::DisconnectFinished(res) => {
                 self.connect_after_routing = false;
+                self.pending_reconnect = false;
                 let s = i18n::tr(self.data.settings.language);
                 self.is_busy = false;
                 self.active_mode = None;
+                self.connected_node_id = None;
                 self.connected_at = None;
                 self.speed_bps = (0, 0);
                 self.url_latency_ms = None;
@@ -2827,14 +3002,14 @@ impl App {
                     .color(Color::from_rgb(0.55, 0.60, 0.68)),
                 row![
                     if self.is_busy {
-                        Element::from(container(text(active_conn_label)).width(165).padding(5))
+                        Element::from(container(text(active_conn_label)).width(220).padding(5))
                     } else {
                         Element::from(pick_list(conn_modes, Some(active_conn_label), move |label| {
                             let mode = MODES.iter().copied()
                                 .find(|&mode| i18n::connection_mode_label(lang, mode) == label)
                                 .expect("selection comes from available modes");
                             Message::SelectConnectionMode(mode)
-                        }).width(165))
+                        }).width(220))
                     },
                     tooltip(
                         container(icons::render(
@@ -2980,12 +3155,13 @@ impl App {
         let top_card = container(
             column![
                 row![
-                    node_card.spacing(3).width(Length::Fill),
+                    node_card.spacing(3),
                     inline_telemetry,
                     primary_action_btn,
                 ]
                 .spacing(14)
-                .align_y(Alignment::Center),
+                .align_y(Alignment::Center)
+                .wrap(),
                 card_divider,
                 controls_row,
             ]
@@ -3120,26 +3296,30 @@ impl App {
                     text(s.label_allow_domains_lists)
                         .size(13)
                         .color(Color::from_rgb(0.86, 0.89, 0.95)),
-                    Space::new().width(Length::Fill),
-                    stats_text,
-                    icon_tooltip(
-                        button(icons::render(
-                            icons::ICON_REFRESH,
-                            15.0,
-                            Color::from_rgb(0.82, 0.86, 0.94),
-                        ))
-                        .padding([6, 8])
-                        .style(dark_surface_button)
-                        .on_press_maybe(if self.routing.loading() {
-                            None
-                        } else {
-                            Some(Message::SyncAllowDomainsLists)
-                        }),
-                        s.btn_sync_allow_domains,
-                    ),
+                    row![
+                        stats_text,
+                        icon_tooltip(
+                            button(icons::render(
+                                icons::ICON_REFRESH,
+                                15.0,
+                                Color::from_rgb(0.82, 0.86, 0.94),
+                            ))
+                            .padding([6, 8])
+                            .style(dark_surface_button)
+                            .on_press_maybe(if self.routing.loading() {
+                                None
+                            } else {
+                                Some(Message::SyncAllowDomainsLists)
+                            }),
+                            s.btn_sync_allow_domains,
+                        ),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
                 ]
                 .spacing(10)
-                .align_y(Alignment::Center),
+                .align_y(Alignment::Center)
+                .wrap(),
                 chips.wrap(),
                 custom_input_row,
             ]

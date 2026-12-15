@@ -38,6 +38,14 @@ pub struct TunManager {
     orig_gw: Option<String>,
     #[cfg(windows)]
     prev_disable_smhnr: Option<Option<u32>>,
+    #[cfg(test)]
+    fake_mode: bool,
+    #[cfg(test)]
+    fake_running: bool,
+    #[cfg(test)]
+    pub(crate) exit_on_prune: bool,
+    #[cfg(test)]
+    fake_update_calls: usize,
 }
 
 impl TunManager {
@@ -51,10 +59,27 @@ impl TunManager {
             orig_gw: None,
             #[cfg(windows)]
             prev_disable_smhnr: None,
+            #[cfg(test)]
+            fake_mode: false,
+            #[cfg(test)]
+            fake_running: false,
+            #[cfg(test)]
+            exit_on_prune: false,
+            #[cfg(test)]
+            fake_update_calls: 0,
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn enable_fake_mode(&mut self) {
+        self.fake_mode = true;
+    }
+
     pub fn is_running(&mut self) -> bool {
+        #[cfg(test)]
+        if self.fake_mode {
+            return self.fake_running;
+        }
         if let Some(child) = &mut self.child {
             matches!(child.try_wait(), Ok(None))
         } else {
@@ -227,6 +252,13 @@ impl TunManager {
         socks_port: u16,
         log_tx: UnboundedSender<String>,
     ) -> Result<()> {
+        #[cfg(test)]
+        if self.fake_mode {
+            let _ = (server_ips, socks_port, log_tx);
+            self.fake_running = true;
+            self.fake_update_calls = 0;
+            return Ok(());
+        }
         #[cfg(not(windows))]
         {
             let _ = (server_ips, socks_port, log_tx);
@@ -235,7 +267,7 @@ impl TunManager {
 
         #[cfg(windows)]
         {
-            self.stop().await;
+            self.stop().await?;
 
             if !Self::is_elevated() {
                 bail!("Administrator privileges are required for TUN mode");
@@ -298,7 +330,7 @@ impl TunManager {
 
             // Wait for the Wintun interface to come up and configure IP, DNS, and split default routes
             if let Err(e) = configure_windows_tun_interface().await {
-                self.stop().await;
+                let _ = self.stop().await;
                 return Err(e);
             }
 
@@ -314,6 +346,15 @@ impl TunManager {
 
     /// Updates host bypass routes without restarting the TUN adapter (used for fast server switching).
     pub async fn update_bypass_routes(&mut self, server_ips: &[String]) -> Result<()> {
+        #[cfg(test)]
+        if self.fake_mode {
+            let _ = server_ips;
+            self.fake_update_calls += 1;
+            if self.exit_on_prune && self.fake_update_calls >= 2 {
+                self.fake_running = false;
+            }
+            return Ok(());
+        }
         #[cfg(not(windows))]
         {
             let _ = server_ips;
@@ -343,21 +384,54 @@ impl TunManager {
     }
 
     /// Stops tun2socks and removes server bypass routes.
-    pub async fn stop(&mut self) {
+    /// Any routes that fail to delete remain tracked in `bypass_ips` so a subsequent `stop()` can retry.
+    pub async fn stop(&mut self) -> Result<()> {
+        #[cfg(test)]
+        if self.fake_mode {
+            self.fake_running = false;
+            return Ok(());
+        }
         if let Some(mut child) = self.child.take() {
             let _ = child.kill().await;
             let _ = child.wait().await;
         }
         #[cfg(windows)]
         {
-            for ip in self.bypass_ips.drain(..) {
-                let _ = run_cmd("route", &["delete", &ip]).await;
-            }
             if let Some(prev) = self.prev_disable_smhnr.take() {
                 restore_dns_leak_protection(prev);
                 let _ = run_cmd("ipconfig", &["/flushdns"]).await;
             }
+            remove_bypass_routes(&mut self.bypass_ips, async |ip| {
+                run_cmd("route", &["delete", ip]).await
+            })
+            .await?;
         }
+        Ok(())
+    }
+}
+
+#[cfg(any(windows, test))]
+async fn remove_bypass_routes(
+    bypass_ips: &mut Vec<String>,
+    mut delete_route: impl AsyncFnMut(&str) -> Result<()>,
+) -> Result<()> {
+    let mut first_err: Option<anyhow::Error> = None;
+    for index in (0..bypass_ips.len()).rev() {
+        let ip = bypass_ips[index].clone();
+        match delete_route(&ip).await {
+            Ok(()) => {
+                bypass_ips.swap_remove(index);
+            }
+            Err(err) => {
+                if first_err.is_none() {
+                    first_err = Some(err.context(format!("Failed to delete bypass route for {ip}")));
+                }
+            }
+        }
+    }
+    match first_err {
+        Some(err) => Err(err),
+        None => Ok(()),
     }
 }
 
@@ -695,36 +769,72 @@ async fn get_default_ipv4_route() -> Result<String> {
         .context("No active default IPv4 gateway found")
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DefaultNetworkInfo {
+    pub interface_name: Option<String>,
+    pub dns_server: Option<String>,
+}
+
+fn parse_default_network_info(stdout: &str) -> DefaultNetworkInfo {
+    let line = stdout.trim();
+    if line.is_empty() {
+        return DefaultNetworkInfo::default();
+    }
+    let (iface_raw, dns_raw) = match line.split_once('\t') {
+        Some((i, d)) => (i.trim(), d.trim()),
+        None => (line, ""),
+    };
+    let interface_name = (!iface_raw.is_empty()).then(|| iface_raw.to_string());
+    let dns_server = dns_raw
+        .parse::<Ipv4Addr>()
+        .ok()
+        .filter(|ip| !ip.is_unspecified())
+        .map(|ip| ip.to_string());
+    DefaultNetworkInfo {
+        interface_name,
+        dns_server,
+    }
+}
+
 /// Detects the Windows interface alias (e.g. `"Ethernet"` or `"Беспроводная сеть"`)
-/// for the active default IPv4 route, excluding `RsXrayTun`.
-/// Used to bind Xray's `direct` outbound (`sockopt.interface`) so direct traffic
-/// never loops back into the TUN adapter.
+/// and primary IPv4 DNS server (falling back to the default gateway) for the active
+/// default IPv4 route, excluding `RsXrayTun`.
 #[cfg(windows)]
-pub async fn detect_default_interface_name() -> Option<String> {
+pub async fn detect_default_network_info() -> DefaultNetworkInfo {
     let output = Command::new("powershell")
         .args([
             "-NoProfile",
             "-Command",
             "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
-             Get-NetRoute -DestinationPrefix '0.0.0.0/0' | \
-             Where-Object { $_.InterfaceAlias -ne 'RsXrayTun' } | \
+             $r = Get-NetRoute -DestinationPrefix '0.0.0.0/0' | \
+             Where-Object { $_.InterfaceAlias -ne 'RsXrayTun' -and $_.NextHop -ne '0.0.0.0' } | \
              Sort-Object RouteMetric | \
-             Select-Object -First 1 -ExpandProperty InterfaceAlias",
+             Select-Object -First 1; \
+             if ($r) { \
+               $dns = (Get-DnsClientServerAddress -InterfaceIndex $r.ifIndex -AddressFamily IPv4).ServerAddresses | Select-Object -First 1; \
+               if (-not $dns) { $dns = $r.NextHop }; \
+               Write-Output \"$($r.InterfaceAlias)`t$dns\" \
+             }",
         ])
         .creation_flags(CREATE_NO_WINDOW)
         .output()
-        .await
-        .ok()?;
+        .await;
+    let Ok(output) = output else {
+        return DefaultNetworkInfo::default();
+    };
     if !output.status.success() {
-        return None;
+        return DefaultNetworkInfo::default();
     }
-    let name = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    if name.is_empty() { None } else { Some(name) }
+    parse_default_network_info(&String::from_utf8_lossy(&output.stdout))
 }
 
 #[cfg(not(windows))]
+pub async fn detect_default_network_info() -> DefaultNetworkInfo {
+    DefaultNetworkInfo::default()
+}
+
 pub async fn detect_default_interface_name() -> Option<String> {
-    None
+    detect_default_network_info().await.interface_name
 }
 
 #[cfg(windows)]
@@ -998,5 +1108,42 @@ mod tests {
         pkt.extend_from_slice(&[0x00, 0x04]); // RDLENGTH 4
         pkt.extend_from_slice(&[132, 243, 167, 181]);
         assert_eq!(parse_dns_a_response(&pkt, tx_id, "a.co"), vec!["132.243.167.181"]);
+    }
+
+    #[test]
+    fn parses_default_network_info_interface_and_dns() {
+        assert_eq!(
+            parse_default_network_info("Ethernet\t192.168.1.1\r\n"),
+            DefaultNetworkInfo {
+                interface_name: Some("Ethernet".into()),
+                dns_server: Some("192.168.1.1".into()),
+            }
+        );
+        assert_eq!(
+            parse_default_network_info("Wi-Fi\t0.0.0.0\n"),
+            DefaultNetworkInfo {
+                interface_name: Some("Wi-Fi".into()),
+                dns_server: None,
+            }
+        );
+        assert_eq!(parse_default_network_info("   "), DefaultNetworkInfo::default());
+    }
+
+    #[tokio::test]
+    async fn failed_route_delete_keeps_remaining_ips_and_allows_retry() {
+        let mut ips = vec!["192.0.2.1".to_string(), "192.0.2.2".to_string()];
+        let err = remove_bypass_routes(&mut ips, async |ip| {
+            if ip == "192.0.2.1" {
+                bail!("access denied");
+            }
+            Ok(())
+        })
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("192.0.2.1"));
+        assert_eq!(ips, vec!["192.0.2.1"]);
+
+        remove_bypass_routes(&mut ips, async |_| Ok(())).await.unwrap();
+        assert!(ips.is_empty());
     }
 }

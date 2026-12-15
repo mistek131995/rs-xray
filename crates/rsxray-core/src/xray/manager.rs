@@ -21,6 +21,10 @@ pub struct CoreManager {
     cores_dir: PathBuf,
     runtime_dir: PathBuf,
     child: Option<Child>,
+    #[cfg(test)]
+    fake_running: bool,
+    #[cfg(test)]
+    fake_start: Option<Box<dyn FnMut(&serde_json::Value) -> Result<()> + Send>>,
 }
 
 impl CoreManager {
@@ -29,7 +33,19 @@ impl CoreManager {
             cores_dir: base_data_dir.join("cores").join("xray"),
             runtime_dir: base_data_dir.join("runtime"),
             child: None,
+            #[cfg(test)]
+            fake_running: false,
+            #[cfg(test)]
+            fake_start: None,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_fake_start(
+        &mut self,
+        f: impl FnMut(&serde_json::Value) -> Result<()> + Send + 'static,
+    ) {
+        self.fake_start = Some(Box::new(f));
     }
 
     pub fn cores_dir(&self) -> &Path {
@@ -210,6 +226,20 @@ impl CoreManager {
     ) -> Result<()> {
         self.stop().await;
 
+        #[cfg(test)]
+        if let Some(fake) = &mut self.fake_start {
+            return match fake(config_json) {
+                Ok(()) => {
+                    self.fake_running = true;
+                    Ok(())
+                }
+                Err(err) => {
+                    self.fake_running = false;
+                    Err(err)
+                }
+            };
+        }
+
         if !binary_path.exists() {
             bail!("Xray binary not found at {}", binary_path.display());
         }
@@ -290,6 +320,10 @@ impl CoreManager {
 
     /// Stops the running Xray process if active.
     pub async fn stop(&mut self) {
+        #[cfg(test)]
+        {
+            self.fake_running = false;
+        }
         if let Some(mut child) = self.child.take() {
             let _ = child.kill().await;
             let _ = child.wait().await;
@@ -298,6 +332,10 @@ impl CoreManager {
     }
 
     pub fn is_running(&mut self) -> bool {
+        #[cfg(test)]
+        if self.fake_start.is_some() {
+            return self.fake_running;
+        }
         if let Some(child) = &mut self.child {
             matches!(child.try_wait(), Ok(None))
         } else {

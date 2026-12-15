@@ -68,10 +68,32 @@ fn resolve_routes(
     Ok(())
 }
 
+#[derive(Debug, Clone)]
+pub struct ConnectError {
+    pub message: String,
+    pub session_preserved: bool,
+}
+
+impl std::fmt::Display for ConnectError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for ConnectError {}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct WorkerError {
+    message: String,
+    #[serde(default)]
+    session_preserved: bool,
+}
+
 #[derive(Default)]
 pub struct ConnectionManager {
     worker: Option<Child>,
     sent_routes: Option<uuid::Uuid>,
+    has_active_session: bool,
 }
 
 fn session_lock(dir: &Path) -> Result<File> {
@@ -92,6 +114,8 @@ impl ConnectionManager {
                 return Ok(false);
             }
             self.worker = None;
+            self.sent_routes = None;
+            self.has_active_session = false;
         }
         Ok(true)
     }
@@ -116,12 +140,20 @@ impl ConnectionManager {
         use_service: bool,
         logs: UnboundedSender<String>,
         snapshot: Option<Arc<RoutingSnapshot>>,
-    ) -> Result<()> {
-        crate::platform::check_mode(settings.connection_mode)?;
+    ) -> std::result::Result<(), ConnectError> {
+        if let Err(err) = crate::platform::check_mode(settings.connection_mode) {
+            return Err(ConnectError {
+                message: format!("{err:#}"),
+                session_preserved: self.has_active_session,
+            });
+        }
         if settings.routing_mode == RoutingMode::AllowDomains
             && !snapshot.as_ref().is_some_and(|s| s.matches(&settings))
         {
-            bail!("Routing rules are not ready");
+            return Err(ConnectError {
+                message: "Routing rules are not ready".into(),
+                session_preserved: self.has_active_session,
+            });
         }
         let revision = snapshot.as_ref().map(|s| s.id());
         let routes = snapshot.map(|s| {
@@ -139,35 +171,85 @@ impl ConnectionManager {
             routes,
         };
         if self.worker.is_none() {
-            let mut cmd = Command::new(std::env::current_exe()?);
-            cmd.arg(WORKER_ARG)
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped());
-            #[cfg(windows)]
-            cmd.creation_flags(0x08000000);
-            let mut child = cmd.spawn()?;
-            let stderr = child.stderr.take().context("Worker stderr unavailable")?;
-            tokio::spawn(async move {
-                let mut lines = BufReader::new(stderr).lines();
-                while let Ok(Some(line)) = lines.next_line().await {
-                    let _ = logs.send(line);
+            let spawn_res: Result<Child> = (|| {
+                let mut cmd = Command::new(std::env::current_exe()?);
+                cmd.arg(WORKER_ARG)
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped());
+                #[cfg(windows)]
+                cmd.creation_flags(0x08000000);
+                let mut child = cmd.spawn()?;
+                let stderr = child.stderr.take().context("Worker stderr unavailable")?;
+                tokio::spawn(async move {
+                    let mut lines = BufReader::new(stderr).lines();
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        let _ = logs.send(line);
+                    }
+                });
+                Ok(child)
+            })();
+            match spawn_res {
+                Ok(child) => self.worker = Some(child),
+                Err(err) => {
+                    self.has_active_session = false;
+                    return Err(ConnectError {
+                        message: format!("{err:#}"),
+                        session_preserved: false,
+                    });
                 }
-            });
-            self.worker = Some(child);
-        }
-        self.sent_routes = None;
-        if let Err(error) = self.request(Some(request)).await {
-            if let Err(cleanup) = self.disconnect().await {
-                return Err(error.context(format!("Session cleanup failed: {cleanup:#}")));
             }
-            return Err(error);
         }
-        self.sent_routes = revision;
-        Ok(())
+        let prev_routes = self.sent_routes;
+        self.sent_routes = None;
+        match self.request(Some(request)).await {
+            Ok(Ok(())) => {
+                self.sent_routes = revision;
+                self.has_active_session = true;
+                Ok(())
+            }
+            Ok(Err(worker_err)) if worker_err.session_preserved => {
+                self.sent_routes = prev_routes;
+                self.has_active_session = true;
+                Err(ConnectError {
+                    message: worker_err.message,
+                    session_preserved: true,
+                })
+            }
+            Ok(Err(worker_err)) => {
+                self.has_active_session = false;
+                let error = anyhow::Error::msg(worker_err.message);
+                let message = match self.disconnect().await {
+                    Ok(()) => format!("{error:#}"),
+                    Err(cleanup) => {
+                        format!("{:#}", error.context(format!("Session cleanup failed: {cleanup:#}")))
+                    }
+                };
+                Err(ConnectError {
+                    message,
+                    session_preserved: false,
+                })
+            }
+            Err(error) => {
+                self.has_active_session = false;
+                let message = match self.disconnect().await {
+                    Ok(()) => format!("{error:#}"),
+                    Err(cleanup) => {
+                        format!("{:#}", error.context(format!("Session cleanup failed: {cleanup:#}")))
+                    }
+                };
+                Err(ConnectError {
+                    message,
+                    session_preserved: false,
+                })
+            }
+        }
     }
 
-    async fn request(&mut self, start: Option<Start>) -> Result<()> {
+    async fn request(
+        &mut self,
+        start: Option<Start>,
+    ) -> Result<std::result::Result<(), WorkerError>> {
         let child = self.worker.as_mut().context("Missing connection worker")?;
         let mut request = serde_json::to_vec(&start)?;
         request.push(b'\n');
@@ -182,14 +264,19 @@ impl ConnectionManager {
         if BufReader::new(stdout).read_line(&mut response).await? == 0 {
             bail!("Connection worker exited unexpectedly");
         }
-        serde_json::from_str::<Result<(), String>>(&response)?.map_err(anyhow::Error::msg)
+        Ok(serde_json::from_str::<std::result::Result<(), WorkerError>>(&response)?)
     }
 
     pub async fn disconnect(&mut self) -> Result<()> {
+        self.has_active_session = false;
         if self.worker.is_none() {
             return Ok(());
         }
-        let result = self.request(None).await;
+        let result = match self.request(None).await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(worker_err)) => Err(anyhow::Error::msg(worker_err.message)),
+            Err(error) => Err(error),
+        };
         if let Some(child) = self.worker.as_mut() {
             if result.is_err() && child.try_wait()?.is_none() {
                 // Keep the session alive for an explicit retry if restoration failed.
@@ -199,6 +286,7 @@ impl ConnectionManager {
             child.wait().await?;
         }
         self.worker = None;
+        self.sent_routes = None;
         result
     }
 }
@@ -233,6 +321,27 @@ impl Owner {
     }
 }
 
+#[derive(Clone)]
+struct ActiveSession {
+    binary_path: PathBuf,
+    config: serde_json::Value,
+    socks_port: u16,
+    http_port: u16,
+    ips: Vec<String>,
+    owner: Owner,
+    routes: Option<Arc<RoutingSnapshot>>,
+}
+
+fn merge_ips(current: &[String], next: &[String]) -> Vec<String> {
+    let mut merged = Vec::with_capacity(current.len() + next.len());
+    for ip in current.iter().chain(next.iter()) {
+        if !merged.contains(ip) {
+            merged.push(ip.clone());
+        }
+    }
+    merged
+}
+
 struct Session {
     dir: PathBuf,
     owner: Owner,
@@ -241,6 +350,7 @@ struct Session {
     #[cfg(target_os = "macos")]
     probe: tokio::task::JoinSet<()>,
     routes: Option<Arc<RoutingSnapshot>>,
+    active: Option<ActiveSession>,
 }
 
 impl Session {
@@ -253,10 +363,113 @@ impl Session {
             #[cfg(target_os = "macos")]
             probe: tokio::task::JoinSet::new(),
             routes: None,
+            active: None,
         }
     }
 
+    fn is_preserved(&mut self) -> bool {
+        let Some(active) = &self.active else {
+            return false;
+        };
+        if self.owner != active.owner || !self.xray.is_running() {
+            return false;
+        }
+        match active.owner {
+            Owner::LocalTun(_) => self.tun.is_running(),
+            _ => true,
+        }
+    }
+
+    async fn rollback_after_start_error(
+        &mut self,
+        err: anyhow::Error,
+        prev: Option<ActiveSession>,
+        keep_tun: bool,
+        reuse_owner: bool,
+        logs: UnboundedSender<String>,
+        mut send_service: impl AsyncFnMut(ServiceRequest) -> Result<ServiceResponse>,
+    ) -> anyhow::Error {
+        let Some(prev) = prev else {
+            return err;
+        };
+        if !reuse_owner {
+            return err;
+        }
+        if let Err(rollback_err) = self
+            .xray
+            .start(
+                &prev.binary_path,
+                &prev.config,
+                prev.socks_port,
+                prev.http_port,
+                logs.clone(),
+            )
+            .await
+        {
+            let _ = self.stop_with_service(&mut send_service).await;
+            return err.context(format!("Rollback failed: {rollback_err:#}"));
+        }
+        if keep_tun {
+            let tun_ok: Result<()> = match prev.owner {
+                Owner::LocalTun(_) => {
+                    if !self.tun.is_running() {
+                        Err(anyhow::anyhow!("TUN adapter is no longer running"))
+                    } else {
+                        self.tun.update_bypass_routes(&prev.ips).await
+                    }
+                }
+                Owner::ServiceTun(port) => {
+                    match update_service_bypass_routes(port, &prev.ips, &mut send_service).await {
+                        Ok(response) => {
+                            for line in response.logs {
+                                let _ = logs.send(line);
+                            }
+                            if !response.tun_running {
+                                // Keep Owner::ServiceTun so stop_with_service sends StopTun
+                                // and cleans up stale routes / SMHNR in the service.
+                                Err(anyhow::anyhow!(
+                                    "TUN adapter stopped during rollback: {}",
+                                    response.message
+                                ))
+                            } else if !response.ok {
+                                Err(anyhow::anyhow!(
+                                    "Failed to restore TUN routes: {}",
+                                    response.message
+                                ))
+                            } else {
+                                Ok(())
+                            }
+                        }
+                        Err(e) => Err(e),
+                    }
+                }
+                _ => Ok(()),
+            };
+            if let Err(rollback_err) = tun_ok {
+                let _ = self.stop_with_service(&mut send_service).await;
+                return err.context(format!("Rollback failed: {rollback_err:#}"));
+            }
+        }
+        if !self.xray.is_running() {
+            let _ = self.stop_with_service(&mut send_service).await;
+            return err.context("Rollback failed: previous Xray exited");
+        }
+        self.owner = prev.owner;
+        self.routes = prev.routes.clone();
+        self.active = Some(prev);
+        let _ = logs.send("[RsXray] Switch failed; restored previous connection.".into());
+        err
+    }
+
     async fn stop(&mut self) -> Result<()> {
+        self.stop_with_service(send_request).await
+    }
+
+    async fn stop_with_service(
+        &mut self,
+        mut send_service: impl AsyncFnMut(ServiceRequest) -> Result<ServiceResponse>,
+    ) -> Result<()> {
+        self.active = None;
         // A failed network cleanup must never leave the child process running.
         // Keep the owner until cleanup succeeds so the next stop can retry it.
         #[cfg(target_os = "macos")]
@@ -289,9 +502,9 @@ impl Session {
             Owner::Idle => return Ok(()),
             Owner::LocalOnly => {}
             Owner::Proxy => sysproxy::restore(&self.dir)?,
-            Owner::LocalTun(_) => self.tun.stop().await,
+            Owner::LocalTun(_) => self.tun.stop().await?,
             Owner::ServiceTun(_) => {
-                let response = send_request(ServiceRequest::StopTun).await?;
+                let response = send_service(ServiceRequest::StopTun).await?;
                 if !response.ok || response.tun_running {
                     bail!("{}", response.message);
                 }
@@ -302,6 +515,15 @@ impl Session {
     }
 
     async fn start(&mut self, request: Start, logs: UnboundedSender<String>) -> Result<()> {
+        self.start_with_service(request, logs, send_request).await
+    }
+
+    async fn start_with_service(
+        &mut self,
+        request: Start,
+        logs: UnboundedSender<String>,
+        mut send_service: impl AsyncFnMut(ServiceRequest) -> Result<ServiceResponse>,
+    ) -> Result<()> {
         let Start {
             node,
             settings,
@@ -317,8 +539,10 @@ impl Session {
             .into_iter()
             .find(|item| item.version == version)
             .context("Requested core is no longer installed")?;
-        resolve_routes(&settings, routes, &mut self.routes)?;
-        let rules = self.routes.as_ref().map(|s| s.rules());
+        let binary_path = PathBuf::from(&core.binary_path);
+        let mut next_routes = self.routes.clone();
+        resolve_routes(&settings, routes, &mut next_routes)?;
+        let rules = next_routes.as_ref().map(|s| s.rules());
         let mut config = generate_xray_config_with_lists(&node, &settings, rules);
         #[cfg(target_os = "macos")]
         if self.owner == Owner::PacketTunnel {
@@ -326,11 +550,18 @@ impl Session {
             self.stop().await?;
         }
         let ips = tun::resolve_ipv4(&node.server).await;
+        let need_net_info = settings.connection_mode == ConnectionMode::Tun
+            || settings.routing_mode == RoutingMode::AllowDomains;
+        let net_info = if need_net_info {
+            tun::detect_default_network_info().await
+        } else {
+            tun::DefaultNetworkInfo::default()
+        };
         if settings.connection_mode == ConnectionMode::Tun {
             if ips.is_empty() {
                 bail!("No IPv4 addresses resolved for VPN server");
             }
-            if let Some(iface) = tun::detect_default_interface_name().await {
+            if let Some(iface) = &net_info.interface_name {
                 if let Some(outbounds) = config["outbounds"].as_array_mut() {
                     for ob in outbounds.iter_mut().filter(|ob| ob["tag"] == "direct") {
                         ob["streamSettings"] = serde_json::json!({"sockopt":{"interface":iface}});
@@ -340,8 +571,6 @@ impl Session {
             }
         }
         if let Some(ip) = ips.first() {
-            config["dns"] =
-                serde_json::json!({"hosts":{(node.server):ip},"servers":["1.1.1.1","8.8.8.8"]});
             let proxy = &mut config["outbounds"][0]["settings"];
             for key in ["vnext", "servers"] {
                 if let Some(server) = proxy.get_mut(key).and_then(|v| v.get_mut(0)) {
@@ -349,15 +578,115 @@ impl Session {
                 }
             }
         }
+        if settings.routing_mode == RoutingMode::AllowDomains
+            && let Some(router_dns) = &net_info.dns_server
+        {
+            let proxy_domains = rules.map(|r| r.domains.as_slice()).unwrap_or(&[]);
+            configure_allow_domains_split_dns(
+                &mut config,
+                &node.server,
+                ips.first().map(String::as_str),
+                proxy_domains,
+                router_dns,
+            );
+            let _ = logs.send(format!(
+                "[DNS] Split DNS: direct -> {router_dns}, proxy lists -> {}",
+                if router_dns == "1.1.1.1" {
+                    "8.8.8.8"
+                } else {
+                    "1.1.1.1"
+                }
+            ));
+        } else if let Some(ip) = ips.first() {
+            config["dns"] =
+                serde_json::json!({"hosts":{(node.server):ip},"servers":["1.1.1.1","8.8.8.8"]});
+        }
 
-        let keep_tun = self.owner == next
+        let prev = self.active.clone();
+        let mut keep_tun = self.owner == next
             && match next {
                 Owner::LocalTun(_) => self.tun.is_running(),
                 Owner::ServiceTun(_) => true,
                 _ => false,
             };
-        if !keep_tun {
-            self.stop().await?;
+        // Install bypass routes for the new server BEFORE launching the new Xray process,
+        // while keeping the previous server's routes until Xray finishes switching.
+        if keep_tun {
+            let pre_ips = prev
+                .as_ref()
+                .map(|p| merge_ips(&p.ips, &ips))
+                .unwrap_or_else(|| ips.clone());
+            match next {
+                Owner::LocalTun(_) => {
+                    if let Err(err) = self.tun.update_bypass_routes(&pre_ips).await {
+                        let undo_ok = match &prev {
+                            Some(prev) => {
+                                self.tun.update_bypass_routes(&prev.ips).await.is_ok()
+                                    && self.tun.is_running()
+                            }
+                            None => false,
+                        };
+                        if !undo_ok {
+                            self.active = None;
+                        }
+                        return Err(err);
+                    }
+                }
+                Owner::ServiceTun(port) => {
+                    let response = match update_service_bypass_routes(
+                        port,
+                        &pre_ips,
+                        &mut send_service,
+                    )
+                    .await
+                    {
+                        Ok(response) => response,
+                        Err(err) => {
+                            // Service is unreachable; we cannot assume the previous TUN session is alive.
+                            self.active = None;
+                            return Err(err);
+                        }
+                    };
+                    for line in response.logs {
+                        let _ = logs.send(line);
+                    }
+                    if !response.tun_running {
+                        // Legacy or restarted service no longer has the adapter: fall back to StartTun.
+                        keep_tun = false;
+                    } else if !response.ok {
+                        let undo_res = match &prev {
+                            Some(prev) => {
+                                update_service_bypass_routes(port, &prev.ips, &mut send_service)
+                                    .await
+                            }
+                            None => Err(anyhow::anyhow!("Missing previous session")),
+                        };
+                        match undo_res {
+                            Ok(undo) if undo.ok && undo.tun_running => {}
+                            _ => {
+                                // Keep Owner::ServiceTun so subsequent stop() sends StopTun.
+                                self.active = None;
+                            }
+                        }
+                        bail!("{}", response.message);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let reuse_owner = keep_tun
+            || (self.owner == next
+                && match next {
+                    Owner::LocalOnly => true,
+                    Owner::Proxy => prev
+                        .as_ref()
+                        .is_some_and(|p| p.owner == next && p.http_port == settings.http_port),
+                    _ => false,
+                });
+
+        if !reuse_owner {
+            self.stop_with_service(&mut send_service).await?;
         }
         #[cfg(target_os = "macos")]
         let bridge = if next == Owner::PacketTunnel {
@@ -367,16 +696,22 @@ impl Session {
         } else {
             None
         };
-        self.xray
+        if let Err(err) = self
+            .xray
             .start(
-                Path::new(&core.binary_path),
+                &binary_path,
                 &config,
                 settings.socks_port,
                 settings.http_port,
                 logs.clone(),
             )
-            .await?;
-        if !keep_tun {
+            .await
+        {
+            return Err(self
+                .rollback_after_start_error(err, prev, keep_tun, reuse_owner, logs, send_service)
+                .await);
+        }
+        if !reuse_owner {
             self.owner = Owner::LocalOnly;
         }
         if cfg!(windows) && !keep_tun && settings.connection_mode == ConnectionMode::Tun {
@@ -386,7 +721,7 @@ impl Session {
             }
         }
         #[cfg(target_os = "macos")]
-        if next == Owner::Proxy {
+        if next == Owner::Proxy && !reuse_owner {
             let dir = self.dir.clone();
             let port = settings.http_port;
             tokio::task::spawn_blocking(move || sysproxy::enable(&dir, port)).await??;
@@ -394,11 +729,22 @@ impl Session {
             if !self.xray.is_running() {
                 bail!("Xray exited while configuring the proxy");
             }
+            self.routes = next_routes;
+            self.active = Some(ActiveSession {
+                binary_path,
+                config,
+                socks_port: settings.socks_port,
+                http_port: settings.http_port,
+                ips,
+                owner: next,
+                routes: self.routes.clone(),
+            });
             return Ok(());
         }
         self.owner = next;
         match next {
             Owner::LocalOnly => {}
+            Owner::Proxy if reuse_owner => {}
             Owner::Proxy => sysproxy::enable(&self.dir, settings.http_port)?,
             #[cfg(target_os = "macos")]
             Owner::PacketTunnel => {
@@ -412,11 +758,57 @@ impl Session {
                 })
                 .await??;
             }
-            Owner::LocalTun(_) if keep_tun => self.tun.update_bypass_routes(&ips).await?,
-            Owner::LocalTun(port) => self.tun.start(ips, port, logs).await?,
+            Owner::LocalTun(_) if keep_tun => {
+                if !self.tun.is_running() {
+                    self.active = None;
+                    bail!("TUN adapter stopped unexpectedly during switch");
+                }
+                // Prune stale bypass routes from the previous server; fail if cleanup fails
+                // so old server IPs are never silently left bypassed outside TUN.
+                if let Err(err) = self.tun.update_bypass_routes(&ips).await {
+                    self.active = None;
+                    return Err(err.context("Failed to remove old bypass routes"));
+                }
+                if !self.tun.is_running() {
+                    self.active = None;
+                    bail!("TUN adapter stopped unexpectedly during switch");
+                }
+            }
+            Owner::LocalTun(port) => self.tun.start(ips.clone(), port, logs.clone()).await?,
+            Owner::ServiceTun(port) if keep_tun => {
+                match update_service_bypass_routes(port, &ips, &mut send_service).await {
+                    Ok(response) => {
+                        for line in response.logs {
+                            let _ = logs.send(line);
+                        }
+                        if !response.tun_running {
+                            // Keep Owner::ServiceTun(port) so subsequent stop() sends StopTun
+                            // to clean up routes and DNS settings left in the service.
+                            self.active = None;
+                            bail!(
+                                "TUN adapter stopped unexpectedly during switch: {}",
+                                response.message
+                            );
+                        }
+                        if !response.ok {
+                            self.active = None;
+                            bail!(
+                                "Failed to remove old bypass routes: {}",
+                                response.message
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        // Keep Owner::ServiceTun(port) so subsequent stop() sends StopTun.
+                        self.active = None;
+                        return Err(err.context("Failed to verify TUN adapter after switch"));
+                    }
+                }
+            }
             Owner::ServiceTun(port) => {
                 let response =
-                    configure_service_tun(&self.dir, port, ips, keep_tun, send_request).await?;
+                    configure_service_tun(&self.dir, port, ips.clone(), false, &mut send_service)
+                        .await?;
                 for line in response.logs {
                     let _ = logs.send(line);
                 }
@@ -430,9 +822,93 @@ impl Session {
             Owner::Idle => unreachable!(),
         }
         if !self.xray.is_running() {
-            bail!("Xray exited while configuring the network");
+            let err = anyhow::anyhow!("Xray exited while configuring the network");
+            return Err(self
+                .rollback_after_start_error(err, prev, keep_tun, reuse_owner, logs, send_service)
+                .await);
         }
+        self.routes = next_routes;
+        self.active = Some(ActiveSession {
+            binary_path,
+            config,
+            socks_port: settings.socks_port,
+            http_port: settings.http_port,
+            ips,
+            owner: next,
+            routes: self.routes.clone(),
+        });
         Ok(())
+    }
+}
+
+/// In `AllowDomains` mode, route DNS for listed domains through the VPN proxy
+/// and send all other DNS queries to the router/physical network DNS so that
+/// router-side VPN policy routing (FakeIP / ipset) keeps working for `direct` traffic.
+fn configure_allow_domains_split_dns(
+    config: &mut serde_json::Value,
+    node_server: &str,
+    node_ip: Option<&str>,
+    proxy_domains: &[String],
+    router_dns: &str,
+) {
+    let proxy_dns = if router_dns == "1.1.1.1" {
+        "8.8.8.8"
+    } else {
+        "1.1.1.1"
+    };
+    let mut servers = Vec::new();
+    if !proxy_domains.is_empty() {
+        servers.push(serde_json::json!({
+            "address": proxy_dns,
+            "domains": proxy_domains,
+            "skipFallback": true
+        }));
+    }
+    servers.push(serde_json::json!(router_dns));
+
+    let mut dns = serde_json::json!({
+        "servers": servers,
+        "tag": "dns-internal"
+    });
+    if let Some(ip) = node_ip {
+        dns["hosts"] = serde_json::json!({ (node_server): ip });
+    }
+    config["dns"] = dns;
+
+    if let Some(outbounds) = config["outbounds"].as_array_mut() {
+        for ob in outbounds.iter_mut().filter(|ob| ob["tag"] == "direct") {
+            ob["settings"] = serde_json::json!({ "domainStrategy": "UseIP" });
+        }
+        outbounds.push(serde_json::json!({
+            "tag": "dns-out",
+            "protocol": "dns"
+        }));
+    }
+
+    if let Some(rules) = config["routing"]["rules"].as_array_mut() {
+        let insert_at = usize::from(rules.first().is_some_and(|r| r["outboundTag"] == "api"));
+        let mut dns_rules = vec![serde_json::json!({
+            "type": "field",
+            "inboundTag": ["socks-in"],
+            "port": "53",
+            "outboundTag": "dns-out"
+        })];
+        if !proxy_domains.is_empty() {
+            dns_rules.push(serde_json::json!({
+                "type": "field",
+                "inboundTag": ["dns-internal"],
+                "ip": [proxy_dns],
+                "outboundTag": "proxy"
+            }));
+        }
+        dns_rules.push(serde_json::json!({
+            "type": "field",
+            "inboundTag": ["dns-internal"],
+            "outboundTag": "direct"
+        }));
+        for (offset, rule) in dns_rules.into_iter().enumerate() {
+            rules.insert(insert_at + offset, rule);
+        }
     }
 }
 
@@ -541,6 +1017,18 @@ fn prepare_tunnel(
     Ok((port, interface, secret))
 }
 
+async fn update_service_bypass_routes(
+    socks_port: u16,
+    ips: &[String],
+    mut send: impl AsyncFnMut(ServiceRequest) -> Result<ServiceResponse>,
+) -> Result<ServiceResponse> {
+    send(ServiceRequest::UpdateBypassRoutes {
+        socks_port,
+        bypass_ips: ips.iter().map(|ip| ip.parse()).collect::<Result<_, _>>()?,
+    })
+    .await
+}
+
 async fn configure_service_tun(
     dir: &Path,
     socks_port: u16,
@@ -549,11 +1037,7 @@ async fn configure_service_tun(
     mut send: impl AsyncFnMut(ServiceRequest) -> Result<ServiceResponse>,
 ) -> Result<ServiceResponse> {
     if reuse {
-        let response = send(ServiceRequest::UpdateBypassRoutes {
-            socks_port,
-            bypass_ips: ips.iter().map(|ip| ip.parse()).collect::<Result<_, _>>()?,
-        })
-        .await?;
+        let response = update_service_bypass_routes(socks_port, &ips, &mut send).await?;
         // Older services reject unknown commands with ok=false, tun_running=false.
         // StartTun also recovers when a restarted service no longer has the adapter.
         if response.tun_running || response.ok {
@@ -638,7 +1122,13 @@ async fn serve(
                 Some(start) => session.start(start, logs.clone()).await,
                 None => session.stop().await,
             };
-            let value = response.map_err(|err| format!("{err:#}"));
+            let value: std::result::Result<(), WorkerError> = match response {
+                Ok(()) => Ok(()),
+                Err(err) => Err(WorkerError {
+                    message: format!("{err:#}"),
+                    session_preserved: session.is_preserved(),
+                }),
+            };
             serde_json::to_writer(&mut output, &value)?;
             writeln!(output)?;
             output.flush()?;
@@ -958,5 +1448,656 @@ mod tests {
             );
         }
         assert_eq!(session.owner, Owner::Idle);
+    }
+
+    #[test]
+    fn merge_ips_keeps_previous_and_adds_new_without_duplicates() {
+        let old = vec!["192.0.2.1".to_string(), "192.0.2.2".to_string()];
+        let new = vec!["192.0.2.2".to_string(), "192.0.2.3".to_string()];
+        assert_eq!(
+            merge_ips(&old, &new),
+            vec!["192.0.2.1", "192.0.2.2", "192.0.2.3"]
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_switch_keeps_existing_session_preserved() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = Session::new(dir.path());
+        session.owner = Owner::LocalOnly;
+        let request = Start {
+            settings: AppSettings {
+                connection_mode: ConnectionMode::LocalOnly,
+                ..Default::default()
+            },
+            node: crate::parser::parse_single_uri("trojan://test@192.0.2.9:443").unwrap(),
+            version: "missing-core".into(),
+            use_service: false,
+            routes: None,
+        };
+        let (tx, _) = mpsc::unbounded_channel();
+        let err = session.start(request, tx).await.unwrap_err();
+        assert!(err.to_string().contains("Requested core is no longer installed"));
+        assert_eq!(session.owner, Owner::LocalOnly);
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn setup_fake_session_dir() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let xray_dir = dir.path().join("cores").join("xray").join("v1");
+        std::fs::create_dir_all(&xray_dir).unwrap();
+        let xray_bin = if cfg!(windows) { "xray.exe" } else { "xray" };
+        for file in [xray_bin, "geoip.dat", "geosite.dat"] {
+            std::fs::write(xray_dir.join(file), b"dummy").unwrap();
+        }
+        let tun_dir = dir.path().join("cores").join("tun");
+        std::fs::create_dir_all(&tun_dir).unwrap();
+        let tun_bin = if cfg!(windows) {
+            "tun2socks.exe"
+        } else {
+            "tun2socks"
+        };
+        std::fs::write(tun_dir.join(tun_bin), b"dummy").unwrap();
+        if cfg!(windows) {
+            std::fs::write(tun_dir.join("wintun.dll"), b"dummy").unwrap();
+        }
+        dir
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn service_tun_request(ip: &str) -> Start {
+        Start {
+            settings: AppSettings {
+                connection_mode: ConnectionMode::Tun,
+                ..Default::default()
+            },
+            node: crate::parser::parse_single_uri(&format!("trojan://test@{ip}:443")).unwrap(),
+            version: "v1".into(),
+            use_service: true,
+            routes: None,
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn xray_server_ip(config: &serde_json::Value) -> String {
+        config["outbounds"][0]["settings"]["servers"][0]["address"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string()
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[tokio::test]
+    async fn service_tun_switch_installs_new_routes_before_xray_and_prunes_after() {
+        use std::sync::{Arc, Mutex};
+
+        let dir = setup_fake_session_dir();
+        let mut session = Session::new(dir.path());
+        let events: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let xray_events = events.clone();
+        session.xray.set_fake_start(move |cfg| {
+            xray_events
+                .lock()
+                .unwrap()
+                .push(format!("xray:{}", xray_server_ip(cfg)));
+            Ok(())
+        });
+
+        let (tx, _) = mpsc::unbounded_channel();
+        let svc_events = events.clone();
+        session
+            .start_with_service(service_tun_request("192.0.2.1"), tx.clone(), async |req| {
+                if let ServiceRequest::StartTun { bypass_ips, .. } = req {
+                    svc_events
+                        .lock()
+                        .unwrap()
+                        .push(format!("start:{bypass_ips:?}"));
+                }
+                Ok(ServiceResponse {
+                    ok: true,
+                    tun_running: true,
+                    message: "ok".into(),
+                    logs: vec![],
+                })
+            })
+            .await
+            .unwrap();
+        events.lock().unwrap().clear();
+
+        let svc_events = events.clone();
+        session
+            .start_with_service(service_tun_request("192.0.2.2"), tx, async |req| {
+                if let ServiceRequest::UpdateBypassRoutes { bypass_ips, .. } = req {
+                    let ips: Vec<String> = bypass_ips.iter().map(ToString::to_string).collect();
+                    svc_events.lock().unwrap().push(format!("routes:{ips:?}"));
+                }
+                Ok(ServiceResponse {
+                    ok: true,
+                    tun_running: true,
+                    message: "ok".into(),
+                    logs: vec![],
+                })
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec![
+                r#"routes:["192.0.2.1", "192.0.2.2"]"#,
+                "xray:192.0.2.2",
+                r#"routes:["192.0.2.2"]"#,
+            ]
+        );
+        assert!(session.is_preserved());
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[tokio::test]
+    async fn service_tun_lost_after_switch_fails_and_is_not_preserved() {
+        let dir = setup_fake_session_dir();
+        let mut session = Session::new(dir.path());
+        session.xray.set_fake_start(|_| Ok(()));
+
+        let (tx, _) = mpsc::unbounded_channel();
+        session
+            .start_with_service(service_tun_request("192.0.2.1"), tx.clone(), async |_| {
+                Ok(ServiceResponse {
+                    ok: true,
+                    tun_running: true,
+                    message: "ok".into(),
+                    logs: vec![],
+                })
+            })
+            .await
+            .unwrap();
+
+        let mut update_calls = 0usize;
+        let err = session
+            .start_with_service(service_tun_request("192.0.2.2"), tx, async |req| {
+                assert!(matches!(req, ServiceRequest::UpdateBypassRoutes { .. }));
+                update_calls += 1;
+                if update_calls == 1 {
+                    Ok(ServiceResponse {
+                        ok: true,
+                        tun_running: true,
+                        message: "ok".into(),
+                        logs: vec![],
+                    })
+                } else {
+                    Ok(ServiceResponse {
+                        ok: false,
+                        tun_running: false,
+                        message: "adapter gone".into(),
+                        logs: vec![],
+                    })
+                }
+            })
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("TUN adapter stopped"));
+        assert!(!session.is_preserved());
+        assert!(session.active.is_none());
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[tokio::test]
+    async fn rollback_restores_previous_xray_and_routes_when_new_xray_fails() {
+        let dir = setup_fake_session_dir();
+        let mut session = Session::new(dir.path());
+        session.xray.set_fake_start(|cfg| {
+            if xray_server_ip(cfg) == "192.0.2.2" {
+                bail!("new xray failed");
+            }
+            Ok(())
+        });
+
+        let (tx, _) = mpsc::unbounded_channel();
+        session
+            .start_with_service(service_tun_request("192.0.2.1"), tx.clone(), async |_| {
+                Ok(ServiceResponse {
+                    ok: true,
+                    tun_running: true,
+                    message: "ok".into(),
+                    logs: vec![],
+                })
+            })
+            .await
+            .unwrap();
+
+        let mut route_updates = Vec::new();
+        let err = session
+            .start_with_service(service_tun_request("192.0.2.2"), tx, async |req| {
+                if let ServiceRequest::UpdateBypassRoutes { bypass_ips, .. } = req {
+                    route_updates.push(
+                        bypass_ips
+                            .iter()
+                            .map(ToString::to_string)
+                            .collect::<Vec<_>>(),
+                    );
+                }
+                Ok(ServiceResponse {
+                    ok: true,
+                    tun_running: true,
+                    message: "ok".into(),
+                    logs: vec![],
+                })
+            })
+            .await
+            .unwrap_err();
+
+        assert!(err.to_string().contains("new xray failed"));
+        assert_eq!(
+            route_updates,
+            vec![
+                vec!["192.0.2.1".to_string(), "192.0.2.2".to_string()],
+                vec!["192.0.2.1".to_string()],
+            ]
+        );
+        assert!(session.is_preserved());
+        assert_eq!(session.active.as_ref().unwrap().ips, vec!["192.0.2.1"]);
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[tokio::test]
+    async fn rollback_fails_and_cleans_up_if_tun_is_lost_during_rollback() {
+        let dir = setup_fake_session_dir();
+        let mut session = Session::new(dir.path());
+        session.xray.set_fake_start(|cfg| {
+            if xray_server_ip(cfg) == "192.0.2.2" {
+                bail!("new xray failed");
+            }
+            Ok(())
+        });
+
+        let (tx, _) = mpsc::unbounded_channel();
+        session
+            .start_with_service(service_tun_request("192.0.2.1"), tx.clone(), async |_| {
+                Ok(ServiceResponse {
+                    ok: true,
+                    tun_running: true,
+                    message: "ok".into(),
+                    logs: vec![],
+                })
+            })
+            .await
+            .unwrap();
+
+        let mut update_calls = 0usize;
+        let err = session
+            .start_with_service(service_tun_request("192.0.2.2"), tx, async |req| {
+                match req {
+                    ServiceRequest::UpdateBypassRoutes { .. } => {
+                        update_calls += 1;
+                        if update_calls == 1 {
+                            Ok(ServiceResponse {
+                                ok: true,
+                                tun_running: true,
+                                message: "ok".into(),
+                                logs: vec![],
+                            })
+                        } else {
+                            Ok(ServiceResponse {
+                                ok: false,
+                                tun_running: false,
+                                message: "adapter lost".into(),
+                                logs: vec![],
+                            })
+                        }
+                    }
+                    _ => Ok(ServiceResponse {
+                        ok: true,
+                        tun_running: false,
+                        message: "stopped".into(),
+                        logs: vec![],
+                    }),
+                }
+            })
+            .await
+            .unwrap_err();
+
+        assert!(err.to_string().contains("Rollback failed"));
+        assert!(!session.is_preserved());
+        assert!(!session.xray.is_running());
+        assert!(session.active.is_none());
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[tokio::test]
+    async fn first_tun_start_failure_is_not_preserved() {
+        let dir = setup_fake_session_dir();
+        let mut session = Session::new(dir.path());
+        session.xray.set_fake_start(|_| Ok(()));
+
+        let (tx, _) = mpsc::unbounded_channel();
+        let err = session
+            .start_with_service(service_tun_request("192.0.2.1"), tx, async |req| {
+                assert!(matches!(req, ServiceRequest::StartTun { .. }));
+                Ok(ServiceResponse {
+                    ok: false,
+                    tun_running: false,
+                    message: "wintun init failed".into(),
+                    logs: vec![],
+                })
+            })
+            .await
+            .unwrap_err();
+
+        assert!(err.to_string().contains("wintun init failed"));
+        assert!(!session.is_preserved());
+        assert!(session.active.is_none());
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[tokio::test]
+    async fn service_offline_before_switch_is_not_preserved() {
+        let dir = setup_fake_session_dir();
+        let mut session = Session::new(dir.path());
+        session.xray.set_fake_start(|_| Ok(()));
+        let (tx, _) = mpsc::unbounded_channel();
+        session
+            .start_with_service(service_tun_request("192.0.2.1"), tx.clone(), async |_| {
+                Ok(ServiceResponse {
+                    ok: true,
+                    tun_running: true,
+                    message: "ok".into(),
+                    logs: vec![],
+                })
+            })
+            .await
+            .unwrap();
+
+        let err = session
+            .start_with_service(service_tun_request("192.0.2.2"), tx, async |_| {
+                bail!("service offline")
+            })
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("service offline"));
+        assert!(!session.is_preserved());
+        assert!(session.active.is_none());
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[tokio::test]
+    async fn adapter_lost_during_route_undo_is_not_preserved() {
+        let dir = setup_fake_session_dir();
+        let mut session = Session::new(dir.path());
+        session.xray.set_fake_start(|_| Ok(()));
+        let (tx, _) = mpsc::unbounded_channel();
+        session
+            .start_with_service(service_tun_request("192.0.2.1"), tx.clone(), async |_| {
+                Ok(ServiceResponse {
+                    ok: true,
+                    tun_running: true,
+                    message: "ok".into(),
+                    logs: vec![],
+                })
+            })
+            .await
+            .unwrap();
+
+        let mut calls = 0usize;
+        session
+            .start_with_service(service_tun_request("192.0.2.2"), tx, async |_| {
+                calls += 1;
+                Ok(ServiceResponse {
+                    ok: false,
+                    tun_running: calls == 1,
+                    message: "route failure".into(),
+                    logs: vec![],
+                })
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(calls, 2);
+        assert!(!session.is_preserved());
+        assert!(session.active.is_none());
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[tokio::test]
+    async fn lost_final_service_reply_keeps_owner_so_stop_sends_stop_tun() {
+        let dir = setup_fake_session_dir();
+        let mut session = Session::new(dir.path());
+        session.xray.set_fake_start(|_| Ok(()));
+        let (tx, _) = mpsc::unbounded_channel();
+        session
+            .start_with_service(service_tun_request("192.0.2.1"), tx.clone(), async |_| {
+                Ok(ServiceResponse {
+                    ok: true,
+                    tun_running: true,
+                    message: "ok".into(),
+                    logs: vec![],
+                })
+            })
+            .await
+            .unwrap();
+
+        let mut updates = 0usize;
+        let mut stop_tun_sent = false;
+        let mut svc = async |req| {
+            if matches!(req, ServiceRequest::StopTun) {
+                stop_tun_sent = true;
+                return Ok(ServiceResponse {
+                    ok: true,
+                    tun_running: false,
+                    message: "stopped".into(),
+                    logs: vec![],
+                });
+            }
+            updates += 1;
+            if updates == 2 {
+                bail!("lost final reply");
+            }
+            Ok(ServiceResponse {
+                ok: true,
+                tun_running: true,
+                message: "ok".into(),
+                logs: vec![],
+            })
+        };
+
+        session
+            .start_with_service(service_tun_request("192.0.2.2"), tx, &mut svc)
+            .await
+            .unwrap_err();
+        assert!(!session.is_preserved());
+        session.stop_with_service(&mut svc).await.unwrap();
+        assert!(!session.xray.is_running());
+        assert!(stop_tun_sent, "cleanup completed without StopTun");
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[tokio::test]
+    async fn local_tun_exit_during_route_prune_fails_switch() {
+        let dir = setup_fake_session_dir();
+        let mut session = Session::new(dir.path());
+        session.xray.set_fake_start(|_| Ok(()));
+        session.tun.enable_fake_mode();
+        let (tx, _) = mpsc::unbounded_channel();
+
+        let mut first = service_tun_request("192.0.2.1");
+        first.use_service = false;
+        let mut second = service_tun_request("192.0.2.2");
+        second.use_service = false;
+
+        session
+            .start_with_service(first, tx.clone(), async |_| unreachable!())
+            .await
+            .unwrap();
+        session.tun.exit_on_prune = true;
+
+        let result = session
+            .start_with_service(second, tx, async |_| unreachable!())
+            .await;
+        assert!(!session.tun.is_running());
+        assert!(result.is_err());
+        assert!(!session.is_preserved());
+        assert!(session.active.is_none());
+    }
+
+    #[test]
+    fn allow_domains_split_dns_routes_direct_to_router_and_lists_to_proxy() {
+        let settings = AppSettings {
+            routing_mode: RoutingMode::AllowDomains,
+            ..Default::default()
+        };
+        let node = crate::parser::parse_single_uri("trojan://test@vpn.example:443").unwrap();
+        let lists = crate::routing_lists::AllowDomainsRules {
+            domains: vec!["domain:gemini.google.com".into()],
+            ips: vec![],
+        };
+        let mut config = generate_xray_config_with_lists(&node, &settings, Some(&lists));
+
+        configure_allow_domains_split_dns(
+            &mut config,
+            "vpn.example",
+            Some("192.0.2.10"),
+            &lists.domains,
+            "192.168.1.1",
+        );
+
+        assert_eq!(config["dns"]["tag"], "dns-internal");
+        assert_eq!(config["dns"]["hosts"]["vpn.example"], "192.0.2.10");
+        assert_eq!(config["dns"]["servers"][0]["address"], "1.1.1.1");
+        assert_eq!(
+            config["dns"]["servers"][0]["domains"][0],
+            "domain:gemini.google.com"
+        );
+        assert_eq!(config["dns"]["servers"][1], "192.168.1.1");
+
+        let direct = config["outbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|ob| ob["tag"] == "direct")
+            .unwrap();
+        assert_eq!(direct["settings"]["domainStrategy"], "UseIP");
+        assert!(
+            config["outbounds"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|ob| ob["tag"] == "dns-out" && ob["protocol"] == "dns")
+        );
+
+        let rules = config["routing"]["rules"].as_array().unwrap();
+        assert_eq!(rules[0]["outboundTag"], "api");
+        assert_eq!(rules[1]["inboundTag"][0], "socks-in");
+        assert_eq!(rules[1]["port"], "53");
+        assert_eq!(rules[1]["outboundTag"], "dns-out");
+        assert_eq!(rules[2]["inboundTag"][0], "dns-internal");
+        assert_eq!(rules[2]["ip"][0], "1.1.1.1");
+        assert_eq!(rules[2]["outboundTag"], "proxy");
+        assert_eq!(rules[3]["inboundTag"][0], "dns-internal");
+        assert_eq!(rules[3]["outboundTag"], "direct");
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[tokio::test]
+    async fn explicit_service_tun_exit_still_sends_stop_tun_for_cleanup() {
+        let dir = setup_fake_session_dir();
+        let mut session = Session::new(dir.path());
+        session.xray.set_fake_start(|_| Ok(()));
+        let (tx, _) = mpsc::unbounded_channel();
+        session
+            .start_with_service(service_tun_request("192.0.2.1"), tx.clone(), async |_| {
+                Ok(ServiceResponse {
+                    ok: true,
+                    tun_running: true,
+                    message: "ok".into(),
+                    logs: vec![],
+                })
+            })
+            .await
+            .unwrap();
+
+        let mut calls = 0usize;
+        let mut stop_tun_sent = false;
+        let mut svc = async |req| match req {
+            ServiceRequest::StopTun => {
+                stop_tun_sent = true;
+                Ok(ServiceResponse {
+                    ok: true,
+                    tun_running: false,
+                    message: "stopped".into(),
+                    logs: vec![],
+                })
+            }
+            ServiceRequest::UpdateBypassRoutes { .. } => {
+                calls += 1;
+                Ok(ServiceResponse {
+                    ok: true,
+                    tun_running: calls == 1,
+                    message: "ok".into(),
+                    logs: vec![],
+                })
+            }
+            _ => unreachable!(),
+        };
+
+        session
+            .start_with_service(service_tun_request("192.0.2.2"), tx, &mut svc)
+            .await
+            .unwrap_err();
+        assert!(!session.is_preserved());
+        session.stop_with_service(&mut svc).await.unwrap();
+        assert_eq!(calls, 2);
+        assert!(stop_tun_sent);
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[tokio::test]
+    async fn service_prune_failure_fails_switch_instead_of_leaving_stale_route() {
+        let dir = setup_fake_session_dir();
+        let mut session = Session::new(dir.path());
+        session.xray.set_fake_start(|_| Ok(()));
+        let (tx, _) = mpsc::unbounded_channel();
+        session
+            .start_with_service(service_tun_request("192.0.2.1"), tx.clone(), async |_| {
+                Ok(ServiceResponse {
+                    ok: true,
+                    tun_running: true,
+                    message: "ok".into(),
+                    logs: vec![],
+                })
+            })
+            .await
+            .unwrap();
+
+        let mut svc = async |req| match req {
+            ServiceRequest::UpdateBypassRoutes { bypass_ips, .. } => {
+                if bypass_ips.len() == 1 && bypass_ips[0].to_string() == "192.0.2.2" {
+                    return Ok(ServiceResponse {
+                        ok: false,
+                        tun_running: true,
+                        message: "route delete failed".into(),
+                        logs: vec![],
+                    });
+                }
+                Ok(ServiceResponse {
+                    ok: true,
+                    tun_running: true,
+                    message: "ok".into(),
+                    logs: vec![],
+                })
+            }
+            ServiceRequest::StopTun => Ok(ServiceResponse {
+                ok: true,
+                tun_running: false,
+                message: "stopped".into(),
+                logs: vec![],
+            }),
+            _ => unreachable!(),
+        };
+
+        let err = session
+            .start_with_service(service_tun_request("192.0.2.2"), tx, &mut svc)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("Failed to remove old bypass routes"));
+        assert!(!session.is_preserved());
+        assert!(session.active.is_none());
     }
 }
