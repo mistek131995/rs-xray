@@ -40,7 +40,7 @@ impl CoreManager {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(windows, test))]
     pub(crate) fn set_fake_start(
         &mut self,
         f: impl FnMut(&serde_json::Value) -> Result<()> + Send + 'static,

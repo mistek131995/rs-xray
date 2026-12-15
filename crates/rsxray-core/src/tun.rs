@@ -1,3 +1,6 @@
+#[cfg(windows)]
+mod cleanup;
+
 use std::io::{Cursor, Read};
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
@@ -46,6 +49,8 @@ pub struct TunManager {
     pub(crate) exit_on_prune: bool,
     #[cfg(test)]
     fake_update_calls: usize,
+    #[cfg(windows)]
+    routes: cleanup::Routes,
 }
 
 impl TunManager {
@@ -67,12 +72,24 @@ impl TunManager {
             exit_on_prune: false,
             #[cfg(test)]
             fake_update_calls: 0,
+            #[cfg(windows)]
+            routes: cleanup::Routes::System,
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(windows, test))]
     pub(crate) fn enable_fake_mode(&mut self) {
         self.fake_mode = true;
+    }
+
+    #[cfg(all(windows, test))]
+    pub(crate) fn simulate_missing_routes(&mut self) {
+        self.orig_gw = Some("192.0.2.254".into());
+        self.routes = cleanup::Routes::Fake(cleanup::FakeRoutes {
+            table: Some(String::new()),
+            fail_delete: true,
+            ..Default::default()
+        });
     }
 
     pub fn is_running(&mut self) -> bool {
@@ -277,6 +294,7 @@ impl TunManager {
                 bail!("No IPv4 addresses resolved for VPN server");
             }
 
+            self.routes.recover(&log_tx).await?;
             let orig_gw = get_default_ipv4_route()
                 .await
                 .context("Could not determine default IPv4 gateway")?;
@@ -368,14 +386,14 @@ impl TunManager {
             // Install new routes first. Keep successful changes tracked even on error.
             for ip in server_ips {
                 if !self.bypass_ips.contains(ip) {
-                    run_cmd("route", &["add", ip, "mask", "255.255.255.255", gw]).await?;
+                    self.routes.add(ip, gw).await?;
                     self.bypass_ips.push(ip.clone());
                 }
             }
             for index in (0..self.bypass_ips.len()).rev() {
                 let ip = &self.bypass_ips[index];
                 if !server_ips.contains(ip) {
-                    run_cmd("route", &["delete", ip]).await?;
+                    self.routes.remove(ip, gw).await?;
                     self.bypass_ips.swap_remove(index);
                 }
             }
@@ -401,24 +419,25 @@ impl TunManager {
                 restore_dns_leak_protection(prev);
                 let _ = run_cmd("ipconfig", &["/flushdns"]).await;
             }
-            remove_bypass_routes(&mut self.bypass_ips, async |ip| {
-                run_cmd("route", &["delete", ip]).await
-            })
-            .await?;
+            if !self.bypass_ips.is_empty() {
+                let gw = self.orig_gw.as_deref().context("Missing TUN gateway")?;
+                remove_bypass_routes(&mut self.bypass_ips, gw, &mut self.routes).await?;
+            }
         }
         Ok(())
     }
 }
 
-#[cfg(any(windows, test))]
+#[cfg(windows)]
 async fn remove_bypass_routes(
     bypass_ips: &mut Vec<String>,
-    mut delete_route: impl AsyncFnMut(&str) -> Result<()>,
+    gateway: &str,
+    routes: &mut cleanup::Routes,
 ) -> Result<()> {
     let mut first_err: Option<anyhow::Error> = None;
     for index in (0..bypass_ips.len()).rev() {
-        let ip = bypass_ips[index].clone();
-        match delete_route(&ip).await {
+        let ip = &bypass_ips[index];
+        match routes.remove(ip, gateway).await {
             Ok(()) => {
                 bypass_ips.swap_remove(index);
             }
@@ -443,9 +462,14 @@ impl Drop for TunManager {
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
+            #[cfg(test)]
+            if matches!(self.routes, cleanup::Routes::Fake(_)) {
+                return;
+            }
             for ip in self.bypass_ips.drain(..) {
+                let Some(gw) = self.orig_gw.as_deref() else { break };
                 let _ = std::process::Command::new("route")
-                    .args(["delete", &ip])
+                    .args(["delete", &ip, "mask", "255.255.255.255", gw])
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())
                     .creation_flags(CREATE_NO_WINDOW)
@@ -775,6 +799,7 @@ pub struct DefaultNetworkInfo {
     pub dns_server: Option<String>,
 }
 
+#[cfg(any(windows, test))]
 fn parse_default_network_info(stdout: &str) -> DefaultNetworkInfo {
     let line = stdout.trim();
     if line.is_empty() {
@@ -1129,21 +1154,83 @@ mod tests {
         assert_eq!(parse_default_network_info("   "), DefaultNetworkInfo::default());
     }
 
+    #[cfg(windows)]
     #[tokio::test]
     async fn failed_route_delete_keeps_remaining_ips_and_allows_retry() {
-        let mut ips = vec!["192.0.2.1".to_string(), "192.0.2.2".to_string()];
-        let err = remove_bypass_routes(&mut ips, async |ip| {
-            if ip == "192.0.2.1" {
-                bail!("access denied");
-            }
-            Ok(())
-        })
-        .await
-        .unwrap_err();
+        let mut tun = switching_tun(Some("192.0.2.1 255.255.255.255 192.0.2.254 192.0.2.42 5"));
+        tun.bypass_ips.reverse();
+        let err = tun.stop().await.unwrap_err();
         assert!(err.to_string().contains("192.0.2.1"));
-        assert_eq!(ips, vec!["192.0.2.1"]);
+        assert_eq!(tun.bypass_ips, ["192.0.2.1"]);
+        fake_routes(&mut tun).fail_delete = false;
+        tun.stop().await.unwrap();
+        assert!(tun.bypass_ips.is_empty());
+    }
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn persistent_delete_failure_survives_switch_and_stop() {
+        let mut tun = switching_tun(Some("192.0.2.1 255.255.255.255 192.0.2.254 192.0.2.42 5"));
+        let old = "192.0.2.1";
+        tun.update_bypass_routes(&["192.0.2.2".into()])
+            .await
+            .unwrap_err();
+        assert_eq!(tun.bypass_ips, [old, "192.0.2.2"]);
+        assert_eq!(fake_routes(&mut tun).pending[old], "192.0.2.254");
+        assert!(tun.stop().await.unwrap_err().to_string().contains(old));
+        assert_eq!(tun.bypass_ips, [old]);
+        fake_routes(&mut tun).fail_delete = false;
+        tun.stop().await.unwrap();
+        assert!(tun.bypass_ips.is_empty());
+        assert!(fake_routes(&mut tun).pending.is_empty());
+        tun.stop().await.unwrap();
+    }
 
-        remove_bypass_routes(&mut ips, async |_| Ok(())).await.unwrap();
-        assert!(ips.is_empty());
+    #[cfg(windows)]
+    fn switching_tun(table: Option<&str>) -> TunManager {
+        let mut tun = TunManager::new(Path::new("."));
+        tun.orig_gw = Some("192.0.2.254".into());
+        tun.bypass_ips = vec!["192.0.2.1".into(), "192.0.2.2".into()];
+        tun.routes = cleanup::Routes::Fake(cleanup::FakeRoutes {
+            table: table.map(String::from),
+            fail_delete: true,
+            ..Default::default()
+        });
+        tun
+    }
+
+    #[cfg(windows)]
+    fn fake_routes(tun: &mut TunManager) -> &mut cleanup::FakeRoutes {
+        let cleanup::Routes::Fake(fake) = &mut tun.routes else {
+            unreachable!()
+        };
+        fake
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn switch_accepts_missing_route_and_clears_pending_cleanup() {
+        let mut tun = switching_tun(Some("192.0.2.1 255.255.255.255 192.0.2.253 192.0.2.42 5"));
+        fake_routes(&mut tun)
+            .pending
+            .insert("192.0.2.1".into(), "192.0.2.254".into());
+        tun.update_bypass_routes(&["192.0.2.2".into()])
+            .await
+            .unwrap();
+        assert_eq!(tun.bypass_ips, ["192.0.2.2"]);
+        let fake = fake_routes(&mut tun);
+        assert_eq!(fake.deleted, ["192.0.2.1"]);
+        assert_eq!(fake.reads, 1);
+        assert!(fake.pending.is_empty());
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn switch_journals_unverifiable_delete() {
+        let mut tun = switching_tun(None);
+        tun.update_bypass_routes(&["192.0.2.2".into()])
+            .await
+            .unwrap_err();
+        assert_eq!(tun.bypass_ips, ["192.0.2.1", "192.0.2.2"]);
+        assert_eq!(fake_routes(&mut tun).pending["192.0.2.1"], "192.0.2.254");
     }
 }
