@@ -387,6 +387,21 @@ fn parse_statsquery_json(raw: &str) -> Result<TrafficStats> {
     Ok(map)
 }
 
+fn default_client_flow(
+    protocol: &Protocol,
+    transport: TransportKind,
+    security: SecurityKind,
+) -> Option<String> {
+    if *protocol == Protocol::Vless
+        && transport == TransportKind::Tcp
+        && security == SecurityKind::Reality
+    {
+        Some("xtls-rprx-vision".to_string())
+    } else {
+        None
+    }
+}
+
 /// Builds a `ServerInbound` from an `InboundSpec`, generating REALITY keys on the remote VPS if needed.
 async fn build_inbound_from_spec(ssh: &SshSession, spec: &InboundSpec) -> Result<ServerInbound> {
     let credential = match spec.protocol {
@@ -396,14 +411,7 @@ async fn build_inbound_from_spec(ssh: &SshSession, spec: &InboundSpec) -> Result
         }
     };
 
-    let flow = if spec.protocol == Protocol::Vless
-        && spec.transport == TransportKind::Tcp
-        && spec.security == SecurityKind::Reality
-    {
-        Some("xtls-rprx-vision".to_string())
-    } else {
-        None
-    };
+    let flow = default_client_flow(&spec.protocol, spec.transport, spec.security);
 
     let first_client = ServerClient {
         id: Uuid::new_v4(),
@@ -868,6 +876,11 @@ pub async fn update_inbound_on_server(
             existing.reality = None;
             existing.tls = None;
         }
+    }
+
+    let updated_flow = default_client_flow(&spec.protocol, spec.transport, spec.security);
+    for client in &mut existing.clients {
+        client.flow = updated_flow.clone();
     }
 
     if open_firewall {

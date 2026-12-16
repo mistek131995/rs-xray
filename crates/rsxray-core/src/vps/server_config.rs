@@ -105,6 +105,17 @@ fn is_client_active(c: &ServerClient) -> bool {
     true
 }
 
+/// Returns `client.flow` only when the inbound actually supports XTLS flow (VLESS over TCP with TLS/REALITY).
+fn effective_vless_flow<'a>(inbound: &ServerInbound, client: &'a ServerClient) -> Option<&'a str> {
+    if inbound.protocol != Protocol::Vless
+        || !matches!(inbound.transport, Transport::Tcp { .. })
+        || (inbound.reality.is_none() && inbound.tls.is_none())
+    {
+        return None;
+    }
+    client.flow.as_deref().filter(|f| !f.is_empty())
+}
+
 fn build_inbound_json(ib: &ServerInbound) -> Value {
     let active_clients: Vec<&ServerClient> = ib
         .clients
@@ -122,10 +133,8 @@ fn build_inbound_json(ib: &ServerInbound) -> Value {
                         "email": client_xray_email(c),
                         "level": 0
                     });
-                    if let Some(flow) = &c.flow {
-                        if !flow.is_empty() {
-                            obj["flow"] = json!(flow);
-                        }
+                    if let Some(flow) = effective_vless_flow(ib, c) {
+                        obj["flow"] = json!(flow);
                     }
                     obj
                 })
@@ -310,10 +319,8 @@ pub fn build_client_uri(
                 let mut q = url.query_pairs_mut();
                 if inbound.protocol == Protocol::Vless {
                     q.append_pair("encryption", "none");
-                    if let Some(flow) = &client.flow {
-                        if !flow.is_empty() {
-                            q.append_pair("flow", flow);
-                        }
+                    if let Some(flow) = effective_vless_flow(inbound, client) {
+                        q.append_pair("flow", flow);
                     }
                 }
                 append_transport_and_security(&mut q, inbound);
@@ -489,7 +496,7 @@ pub fn to_proxy_node(
             Protocol::Shadowsocks => Some("aes-256-gcm".to_string()),
             Protocol::Trojan => None,
         },
-        flow: client.flow.clone(),
+        flow: effective_vless_flow(inbound, client).map(str::to_string),
         transport: inbound.transport.clone(),
         security,
         subscription_id: None,
@@ -555,6 +562,58 @@ mod tests {
         assert!(uri.contains("pbk=pub_key_test"));
         assert!(uri.contains("sid=a1b2c3d4"));
         assert!(uri.contains("flow=xtls-rprx-vision"));
+    }
+
+    #[test]
+    fn omits_flow_for_xhttp_even_if_client_has_stale_flow() {
+        let client = ServerClient {
+            id: Uuid::new_v4(),
+            name: "Main".to_string(),
+            credential: "11111111-1111-1111-1111-111111111111".to_string(),
+            flow: Some("xtls-rprx-vision".to_string()),
+            enabled: true,
+            limit_gb: None,
+            expire_at: None,
+            up_bytes: 0,
+            down_bytes: 0,
+            traffic_sample: None,
+        };
+        let inbound = ServerInbound {
+            id: Uuid::new_v4(),
+            tag: "vless-8080-abcd".to_string(),
+            protocol: Protocol::Vless,
+            port: 8080,
+            listen: "0.0.0.0".to_string(),
+            transport: Transport::Xhttp {
+                path: Some("/ws".to_string()),
+                host: Some("www.fake-api.io".to_string()),
+                mode: Some("auto".to_string()),
+            },
+            reality: Some(RealityServerSettings {
+                dest: "www.fake-api.io:443".to_string(),
+                server_names: vec!["www.fake-api.io".to_string()],
+                private_key: "priv_key_test".to_string(),
+                public_key: "pub_key_test".to_string(),
+                short_ids: vec!["deec28aa".to_string()],
+                fingerprint: "chrome".to_string(),
+            }),
+            tls: None,
+            clients: vec![client.clone()],
+            enabled: true,
+        };
+
+        let cfg = generate_server_xray_config(&[inbound.clone()]);
+        assert_eq!(
+            cfg["inbounds"][1]["settings"]["clients"][0]["flow"],
+            Value::Null
+        );
+
+        let uri = build_client_uri("191.101.247.145", "Server", &inbound, &client);
+        assert!(uri.contains("type=xhttp"));
+        assert!(!uri.contains("flow="));
+
+        let node = to_proxy_node("191.101.247.145", "Server", &inbound, &client);
+        assert_eq!(node.flow, None);
     }
 
     #[test]
